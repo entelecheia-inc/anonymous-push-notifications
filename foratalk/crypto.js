@@ -88,6 +88,12 @@ async function newChannelKey() {
   return pkcs8.slice(pkcs8.length - 32);
 }
 
+// The only name the server has for a channel.
+async function channelId(key) {
+  const digest = await crypto.subtle.digest("SHA-256", key);
+  return hex(new Uint8Array(digest));
+}
+
 async function encryptChannel(key, obj) {
   const padded = pad(utf8(JSON.stringify(obj)), CHANNEL_PAD);
   const iv = randomBytes(12);

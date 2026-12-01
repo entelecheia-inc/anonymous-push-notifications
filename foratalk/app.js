@@ -8,6 +8,9 @@ const state = {
   box: null,
   dest: null,
   relayId: null,
+  incognitoId: "",
+  // What the server has been told over the current DPNS connection.
+  link: { registered: false, joined: new Set() },
   tokens: [],
   channels: [],
   active: null,
@@ -31,6 +34,7 @@ function load() {
     state.active = raw.active || null;
     state.messages = raw.messages || {};
     state.relayId = raw.relayId || null;
+    state.incognitoId = raw.incognitoId || "";
     if (raw.box) {
       state.box = {
         publicKey: fromHex(raw.box.publicKey),
@@ -54,6 +58,7 @@ function save() {
       active: state.active,
       messages: state.messages,
       relayId: state.relayId,
+      incognitoId: state.incognitoId,
       box: state.box && {
         publicKey: hex(state.box.publicKey),
         secretKey: hex(state.box.secretKey),
@@ -84,6 +89,7 @@ function renderStatus() {
     } live</div>
     <div>Relay ${state.relayId || "—"}</div>
     <div>${escapeHtml(state.realName || "not enrolled")}</div>
+    <div>Forums joined ${state.link.joined.size}/${state.channels.length}</div>
     <div>Server tokens ${state.tokens.length}</div>
     <div>Envelopes ${state.envelopes.opened}/${state.envelopes.received} opened</div>
   `;
@@ -116,7 +122,8 @@ function renderHead() {
   const addr = formatChannel(state.active);
   el.innerHTML = `<h2># ${shortKey(state.active)}</h2>
     <div class="keyline" id="forum-key" title="Click to copy. This key never goes to the server.">${addr}</div>
-    <div class="sub">Anyone with this key is inside. Click it to copy.</div>`;
+    <div class="sub">Anyone with this key is inside. Click it to copy. The server knows
+      this forum only by a hash of the key.</div>`;
   const keyline = document.getElementById("forum-key");
   if (keyline) {
     keyline.onclick = async () => {
@@ -137,8 +144,8 @@ function renderMessages() {
   if (!state.active) {
     root.innerHTML = `<div class="empty">A forum’s name is a 32-byte X25519 key, shown as a Bech32 address
             (foratalk1-…). Dashes are for reading; they are ignored. Anyone
-            with that key can read the broadcast. Everyone receives the same
-            sealed envelopes; only the key opens them.</div>`;
+            with that key can read the forum. The server knows a forum only by
+            a hash of the key, and notifies those who joined it.</div>`;
     return;
   }
   const list = state.messages[state.active] || [];
@@ -171,6 +178,7 @@ function renderDevice() {
     `real name: ${state.realName || "(none)"}`,
     `device token: ${dest ? dest.device_token.slice(0, 16) + "…" : "(none yet)"}`,
     `token held by: DPNS + your relay, never the ForaTalk server`,
+    `incognito ID: ${state.incognitoId.slice(0, 12)}… (sent without your name)`,
     `box public key: ${state.box ? hex(state.box.publicKey).slice(0, 16) + "…" : ""}`,
   ].join("\n");
 }
@@ -208,6 +216,7 @@ function addChannel(input) {
   if (!state.channels.includes(keyHex)) state.channels.unshift(keyHex);
   if (!state.messages[keyHex]) state.messages[keyHex] = [];
   selectChannel(keyHex);
+  syncServer();
 }
 
 function showModal({ title, copy, value, editable, okLabel }) {
@@ -283,6 +292,7 @@ async function registerDestination(relay) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       destination: state.dest,
+      incognito_id: state.incognitoId,
       box_public_key: hex(state.box.publicKey),
     }),
   }).then(async (res) => {
@@ -292,19 +302,58 @@ async function registerDestination(relay) {
   log(`gave destination credential to relay ${relay.id} (not the server)`, "ok");
 }
 
-async function tellServerRelay() {
+// An anonymous request: a blind token proves enrollment, not who is asking.
+async function spendToken(path, body) {
   await ensureTokens();
   const token = state.tokens.shift();
   save();
-  await api("/v1/register-relay", {
+  return api(path, {
     method: "POST",
-    body: JSON.stringify({
-      token: token.token,
-      signature: token.signature,
-      relay_id: state.relayId,
-    }),
+    body: JSON.stringify({ ...body, token: token.token, signature: token.signature }),
   });
-  log(`spent a server token: notify me via relay ${state.relayId}`, "ok");
+}
+
+async function tellServerRelay() {
+  await spendToken("/v1/register-relay", {
+    incognito_id: state.incognitoId,
+    relay_id: state.relayId,
+  });
+  log(`spent a server token: reach my incognito ID via relay ${state.relayId}`, "ok");
+}
+
+async function joinChannel(keyHex) {
+  await spendToken("/v1/join-channel", {
+    incognito_id: state.incognitoId,
+    channel_id: await channelId(fromHex(keyHex)),
+  });
+  log(`spent a server token: my incognito ID joined #${shortKey(keyHex)}`, "ok");
+}
+
+let syncQueue = Promise.resolve();
+
+// Register the relay, then announce each forum not yet announced. Calls run one at a time.
+function syncServer() {
+  syncQueue = syncQueue.then(async () => {
+    const link = state.link;
+    if (!state.connected) return;
+    try {
+      if (!link.registered) {
+        const relay = await pickRelay();
+        await registerDestination(relay);
+        await tellServerRelay();
+        link.registered = true;
+      }
+      for (const keyHex of state.channels) {
+        if (link.joined.has(keyHex)) continue;
+        await joinChannel(keyHex);
+        link.joined.add(keyHex);
+      }
+    } catch (err) {
+      log(err.message, "bad");
+    }
+    renderStatus();
+  });
+  return syncQueue;
 }
 
 function connectDpns() {
@@ -320,6 +369,7 @@ function connectDpns() {
   ws.onopen = () => log("websocket to DPNS open");
   ws.onclose = () => {
     state.connected = false;
+    state.link = { registered: false, joined: new Set() };
     renderStatus();
     log("DPNS websocket closed", "bad");
     setTimeout(connectDpns, 1500);
@@ -330,16 +380,10 @@ function connectDpns() {
     if (msg.type === "credential") {
       state.dest = msg.destination;
       state.connected = true;
+      state.link = { registered: false, joined: new Set() };
       log(`DPNS issued destination credential ${msg.destination.device_token.slice(0, 8)}…`);
       render();
-      try {
-        const relay = await pickRelay();
-        await registerDestination(relay);
-        await tellServerRelay();
-        render();
-      } catch (err) {
-        log(err.message, "bad");
-      }
+      await syncServer();
     } else if (msg.type === "notification") {
       await onNotification(msg.ciphertext);
     }
@@ -388,19 +432,17 @@ async function sendMessage(text) {
     from: state.realName,
     text,
   };
-  const body = await encryptChannel(fromHex(state.active), payload);
-  await ensureTokens();
-  const token = state.tokens.shift();
-  save();
-  await api("/v1/messages", {
-    method: "POST",
-    body: JSON.stringify({
-      body,
-      token: token.token,
-      signature: token.signature,
-    }),
+  const keyHex = state.active;
+  const body = await encryptChannel(fromHex(keyHex), payload);
+  // Join first, so the poster receives his own message.
+  await syncServer();
+  const result = await spendToken("/v1/messages", {
+    channel_id: await channelId(fromHex(keyHex)),
+    body,
   });
-  log(`posted sealed message for #${shortKey(state.active)}; spent a server token`);
+  log(
+    `posted sealed message for #${shortKey(keyHex)}, delivered to ${result.delivered}/${result.members} members; spent a server token`
+  );
 }
 
 function hideGate() {
@@ -411,6 +453,7 @@ async function afterIdentified() {
   await ensureTokens();
   hideGate();
   if (!state.ws) connectDpns();
+  else syncServer();
   render();
 }
 
@@ -434,6 +477,9 @@ async function init() {
   load();
   if (!state.box) {
     state.box = await newDeviceBox();
+  }
+  if (!state.incognitoId) {
+    state.incognitoId = hex(randomBytes(32));
   }
   save();
 

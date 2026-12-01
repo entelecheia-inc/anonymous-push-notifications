@@ -30,8 +30,8 @@
           <div class="empty">
             A forum’s name is a 32-byte X25519 key, shown as a Bech32 address
             (foratalk1-…). Dashes are for reading; they are ignored. Anyone
-            with that key can read the broadcast. Everyone receives the same
-            sealed envelopes; only the key opens them.
+            with that key can read the forum. The server knows a forum only by
+            a hash of the key, and notifies those who joined it.
           </div>
         </div>
         <form class="compose" id="compose">

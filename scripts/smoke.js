@@ -2,7 +2,7 @@ const http = require("http");
 const crypto = require("crypto");
 const { WebSocket } = require("ws");
 const { hex, fromHex } = require("../shared/bytes");
-const { generateX25519, openBox, encryptChannel, decryptChannel } = require("../shared/boxpad");
+const { generateX25519, openBox, channelId, encryptChannel, decryptChannel } = require("../shared/boxpad");
 const { hashToken } = require("../shared/blind");
 const { hexToBigInt, bigIntToHex, modPow, modInv, gcd } = require("../shared/bigint");
 
@@ -123,10 +123,12 @@ async function enroll(count, session) {
   });
 }
 
-async function setupDevice(relay) {
+async function setupDevice(relay, forumKeys) {
   const device = await connectDevice();
+  const incognitoId = hex(crypto.randomBytes(32));
   await postJSON(relay.url + "/v1/destination", {
     destination: device.dest,
+    incognito_id: incognitoId,
     box_public_key: hex(device.box.publicKey),
   });
   const user = await postJSON(SERVER + "/v1/signup", {
@@ -134,13 +136,20 @@ async function setupDevice(relay) {
     password: "demo-pass",
     real_name: "Smoke Tester",
   });
-  const [tok] = await enroll(2, user.session);
+  const tokens = await enroll(1 + forumKeys.length, user.session);
   await postJSON(SERVER + "/v1/register-relay", {
-    token: tok.token,
-    signature: tok.signature,
+    ...tokens.shift(),
+    incognito_id: incognitoId,
     relay_id: relay.id,
   });
-  return device;
+  for (const key of forumKeys) {
+    await postJSON(SERVER + "/v1/join-channel", {
+      ...tokens.shift(),
+      incognito_id: incognitoId,
+      channel_id: channelId(key),
+    });
+  }
+  return { ...device, incognitoId };
 }
 
 function waitNote(device) {
@@ -161,37 +170,76 @@ function waitNote(device) {
   });
 }
 
-async function main() {
-  const { relays } = await getJSON(SERVER + "/v1/relays");
-  if (relays.length < 2) throw new Error("need at least two relays");
-  const a = await setupDevice(relays[0]);
-  const b = await setupDevice(relays[1]);
-  const key = generateX25519().secretKey;
+function read(device, note, key) {
+  return decryptChannel(key, hex(openBox(device.box.secretKey, fromHex(note.ciphertext))));
+}
+
+async function post(key, text) {
   const poster = await postJSON(SERVER + "/v1/signup", {
     username: "p" + hex(crypto.randomBytes(4)),
     password: "demo-pass",
     real_name: "Publius Tester",
   });
-  const [msgTok] = await enroll(1, poster.session);
-  await postJSON(SERVER + "/v1/messages", {
-    body: encryptChannel(key, { v: 1, ts: Date.now(), from: poster.real_name, text: "salve" }),
-    token: msgTok.token,
-    signature: msgTok.signature,
+  const [token] = await enroll(1, poster.session);
+  return postJSON(SERVER + "/v1/messages", {
+    ...token,
+    channel_id: channelId(key),
+    body: encryptChannel(key, { v: 1, ts: Date.now(), from: poster.real_name, text }),
   });
-  const noteA = await waitNote(a);
-  const noteB = await waitNote(b);
-  const opaqueA = hex(openBox(a.box.secretKey, fromHex(noteA.ciphertext)));
-  const opaqueB = hex(openBox(b.box.secretKey, fromHex(noteB.ciphertext)));
-  const msgA = decryptChannel(key, opaqueA);
-  const msgB = decryptChannel(generateX25519().secretKey, opaqueB);
-  if (!msgA || msgA.text !== "salve") throw new Error("holder of the key could not read");
-  if (msgB) throw new Error("wrong key should not open the forum");
+}
+
+async function expectSilence(device, name) {
+  await new Promise((r) => setTimeout(r, 500));
+  if (device.notifications.length) throw new Error(`${name} was notified of a forum not joined`);
+}
+
+async function main() {
+  const { relays } = await getJSON(SERVER + "/v1/relays");
+  if (relays.length < 2) throw new Error("need at least two relays");
+  const forum = generateX25519().secretKey;
+  const other = generateX25519().secretKey;
+  // a and c share a relay, so the relay must pick the addressed device.
+  const a = await setupDevice(relays[0], [forum]);
+  const b = await setupDevice(relays[1], [forum, other]);
+  const c = await setupDevice(relays[0], [other]);
+
+  const first = await post(forum, "salve");
+  if (first.members !== 2 || first.delivered !== 2) {
+    throw new Error("expected 2 of 2 deliveries, got " + JSON.stringify(first));
+  }
+  for (const device of [a, b]) {
+    const msg = read(device, await waitNote(device), forum);
+    if (!msg || msg.text !== "salve") throw new Error("a member could not read");
+  }
+  await expectSilence(c, "c");
+
+  await post(other, "vale");
+  for (const device of [b, c]) {
+    const note = await waitNote(device);
+    const msg = read(device, note, other);
+    if (!msg || msg.text !== "vale") throw new Error("a member could not read");
+    if (read(device, note, forum)) throw new Error("wrong key should not open the forum");
+  }
+  await expectSilence(a, "a");
+
+  const empty = await post(generateX25519().secretKey, "nemo").then(
+    () => "accepted",
+    (err) => err.message
+  );
+  if (!/no reachable members/.test(empty)) throw new Error("empty channel: " + empty);
+
   const knows = await getJSON(SERVER + "/v1/what-i-know");
-  if (knows.channel_ids.length) throw new Error("server learned a channel id");
+  const dump = JSON.stringify(knows);
+  for (const key of [forum, other]) {
+    if (dump.includes(hex(key).slice(0, 12))) throw new Error("server learned a channel key");
+  }
   if (knows.device_tokens.length) throw new Error("server learned a device token");
-  a.ws.close();
-  b.ws.close();
-  console.log("smoke ok: two devices, same envelope, only the key opens it; server knows no channel or token");
+  for (const device of [a, b, c]) {
+    if (dump.includes(device.dest.device_token)) throw new Error("server learned a device token");
+    if (dump.includes(device.incognitoId)) throw new Error("full incognito ID exposed");
+    device.ws.close();
+  }
+  console.log("smoke ok: only members of a channel are notified; server knows no channel key or token");
 }
 
 main().catch((err) => {

@@ -101,6 +101,11 @@ function openBox(deviceSecret, wire) {
   return unpad(padded);
 }
 
+// The only name the server has for a channel.
+function channelId(key32) {
+  return crypto.createHash("sha256").update(Buffer.from(key32)).digest("hex");
+}
+
 function encryptChannel(key32, obj) {
   const { utf8, hex } = require("./bytes");
   const padded = pad(utf8(JSON.stringify(obj)), CHANNEL_PAD);
@@ -130,6 +135,7 @@ module.exports = {
   generateX25519,
   sealFor,
   openBox,
+  channelId,
   encryptChannel,
   decryptChannel,
 };

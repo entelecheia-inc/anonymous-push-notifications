@@ -34,10 +34,11 @@ const rsaFile = loadOrCreateRSA(path.join(ROOT, "data", "server-rsa.json"));
 const rsa = rsaParts(rsaFile);
 
 const relays = new Map(); // id -> url
-const notifyRelays = new Set();
+const members = new Map(); // incognito ID -> relay id
+const channels = new Map(); // channel ID (SHA-256 of the channel key) -> Set of incognito IDs
 const usedTokens = new Set();
 const sessions = new Map(); // session -> username
-let messagesBroadcast = 0;
+let messagesRelayed = 0;
 
 function hashPassword(password, salt) {
   const s = salt || crypto.randomBytes(16).toString("hex");
@@ -129,6 +130,34 @@ function consumeAuthToken(body) {
     throw err;
   }
   usedTokens.add(body.token);
+}
+
+function isId(value) {
+  return typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+}
+
+// Logs and reports show a prefix: whoever knows a full incognito ID can redirect it.
+function short(id) {
+  return id.slice(0, 12);
+}
+
+// Notify every member of the channel through the relay that member asked for.
+async function notifyChannel(channelId, body) {
+  const targets = [...(channels.get(channelId) || [])]
+    .map((incognitoId) => ({ incognitoId, url: relays.get(members.get(incognitoId)) }))
+    .filter((t) => t.url);
+  const authorization = signAuthorization(keys.secretKey, APP_ID, AUTH_TTL);
+  const results = await Promise.all(
+    targets.map(({ incognitoId, url }) =>
+      postJSON(`${url}/v1/notify`, { to: incognitoId, body, authorization })
+        .then(() => true)
+        .catch((err) => {
+          console.log(`foratalk-server: notify ${short(incognitoId)} failed: ${err.message}`);
+          return false;
+        })
+    )
+  );
+  return { members: targets.length, delivered: results.filter(Boolean).length };
 }
 
 const MIME = {
@@ -244,18 +273,47 @@ const httpServer = createServer({
       error(res, 400, "unknown relay");
       return;
     }
+    if (!isId(body.incognito_id)) {
+      error(res, 400, "incognito_id must be 32 bytes of hex");
+      return;
+    }
     try {
       consumeAuthToken(body);
     } catch (err) {
       error(res, err.status || 400, err.message);
       return;
     }
-    notifyRelays.add(relayId);
-    console.log(`foratalk-server: anonymous user asked for relay ${relayId}`);
+    members.set(body.incognito_id, relayId);
+    console.log(
+      `foratalk-server: anonymous ${short(body.incognito_id)} is reachable via relay ${relayId}`
+    );
     json(res, 200, { ok: true, relay_id: relayId });
+  },
+  "POST /v1/join-channel": async (req, res) => {
+    const body = await readJSON(req);
+    if (!isId(body.incognito_id) || !isId(body.channel_id)) {
+      error(res, 400, "incognito_id and channel_id must be 32 bytes of hex");
+      return;
+    }
+    try {
+      consumeAuthToken(body);
+    } catch (err) {
+      error(res, err.status || 400, err.message);
+      return;
+    }
+    if (!channels.has(body.channel_id)) channels.set(body.channel_id, new Set());
+    channels.get(body.channel_id).add(body.incognito_id);
+    console.log(
+      `foratalk-server: anonymous ${short(body.incognito_id)} joined channel ${short(body.channel_id)}`
+    );
+    json(res, 200, { ok: true });
   },
   "POST /v1/messages": async (req, res) => {
     const body = await readJSON(req);
+    if (!isId(body.channel_id)) {
+      error(res, 400, "channel_id must be 32 bytes of hex");
+      return;
+    }
     if (typeof body.body !== "string" || !body.body.length) {
       error(res, 400, "opaque body required");
       return;
@@ -266,39 +324,30 @@ const httpServer = createServer({
       error(res, err.status || 400, err.message);
       return;
     }
-    if (!notifyRelays.size) {
-      error(res, 503, "no relays registered by users yet");
+    const result = await notifyChannel(body.channel_id, body.body);
+    if (!result.members) {
+      error(res, 404, "no reachable members in this channel");
       return;
     }
-    const authorization = signAuthorization(keys.secretKey, APP_ID, AUTH_TTL);
-    const targets = [...notifyRelays].filter((id) => relays.has(id));
-    const results = [];
-    for (const id of targets) {
-      const url = relays.get(id);
-      try {
-        await postJSON(`${url}/v1/notify`, {
-          body: body.body,
-          authorization,
-        });
-        results.push({ relay: id, ok: true });
-      } catch (err) {
-        results.push({ relay: id, ok: false, error: err.message });
-      }
-    }
-    messagesBroadcast += 1;
-    json(res, 200, { ok: true, relays: results });
+    messagesRelayed += 1;
+    // Counts only: a poster must not learn the members' incognito IDs.
+    json(res, 200, { ok: true, ...result });
   },
   "GET /v1/what-i-know"(req, res) {
     json(res, 200, {
       service: "foratalk-server",
-      channel_ids: [],
+      channel_keys: [],
       device_tokens: [],
       relays_announced: [...relays.keys()],
-      relays_users_asked_for: [...notifyRelays],
-      messages_broadcast: messagesBroadcast,
+      incognito_members: [...members].map(([id, relay]) => ({ incognito_id: short(id), relay })),
+      channels: [...channels].map(([id, set]) => ({
+        channel_id: short(id),
+        members: [...set].map(short),
+      })),
+      messages_relayed: messagesRelayed,
       spent_auth_tokens: usedTokens.size,
       identified_users: publicIdentities(),
-      note: "Signup names are known here. Blind tokens unlink later requests, so this server cannot tell which relay or message belongs to whom. Channel keys and device tokens never arrive.",
+      note: "Signup names are known here. This server knows which incognito IDs share a channel and which relay reaches each one. Blind tokens carry no account, so they do not link an incognito ID to a name. Channel keys and device tokens never arrive.",
     });
   },
 });

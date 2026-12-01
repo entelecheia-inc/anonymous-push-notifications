@@ -15,7 +15,7 @@ const publicUrl = process.env.RELAY_URL || `http://${host}:${port}`;
 const dpnsUrl = process.env.DPNS_URL || "http://127.0.0.1:9000";
 const serverUrl = process.env.SERVER_URL || "http://127.0.0.1:8080";
 
-const devices = new Map(); // device_token -> { destination, boxPublicKey }
+const devices = new Map(); // incognito ID -> { destination, boxPublicKey }
 let dpnsVerifyKey = null;
 let serverVerifyKey = null;
 let forwarded = 0;
@@ -48,9 +48,14 @@ const httpServer = createServer({
       error(res, 400, "box_public_key must be 32 bytes");
       return;
     }
+    const incognitoId = body.incognito_id;
+    if (typeof incognitoId !== "string" || !/^[0-9a-f]{64}$/.test(incognitoId)) {
+      error(res, 400, "incognito_id must be 32 bytes of hex");
+      return;
+    }
     const token = body.destination.device_token;
-    devices.set(token, { destination: body.destination, boxPublicKey });
-    log(`device ${token.slice(0, 8)}… registered`);
+    devices.set(incognitoId, { destination: body.destination, boxPublicKey });
+    log(`device ${token.slice(0, 8)}… registered as ${incognitoId.slice(0, 12)}`);
     json(res, 200, { ok: true, relay_id: id });
   },
   "POST /v1/notify": async (req, res) => {
@@ -76,23 +81,25 @@ const httpServer = createServer({
       error(res, 400, "body must be hex");
       return;
     }
-    const results = [];
-    for (const [token, device] of devices) {
-      try {
-        verifyDestination(dpnsVerifyKey, device.destination);
-        const sealed = sealFor(device.boxPublicKey, plaintext);
-        await postJSON(`${dpnsUrl}/v1/push`, {
-          destination: device.destination,
-          authorization: body.authorization,
-          ciphertext: hex(sealed),
-        });
-        results.push({ device: token.slice(0, 8), ok: true });
-      } catch (err) {
-        results.push({ device: token.slice(0, 8), ok: false, error: err.message });
-      }
+    const device = devices.get(body.to);
+    if (!device) {
+      error(res, 404, "unknown recipient");
+      return;
+    }
+    try {
+      verifyDestination(dpnsVerifyKey, device.destination);
+      const sealed = sealFor(device.boxPublicKey, plaintext);
+      await postJSON(`${dpnsUrl}/v1/push`, {
+        destination: device.destination,
+        authorization: body.authorization,
+        ciphertext: hex(sealed),
+      });
+    } catch (err) {
+      error(res, 502, err.message);
+      return;
     }
     forwarded += 1;
-    json(res, 200, { ok: true, relay_id: id, delivered: results });
+    json(res, 200, { ok: true, relay_id: id });
   },
   "GET /v1/what-i-know"(req, res) {
     json(res, 200, {
@@ -100,7 +107,7 @@ const httpServer = createServer({
       id,
       registered_devices: devices.size,
       notifications_forwarded: forwarded,
-      note: "This relay holds destination credentials for its devices. It never sees channel keys. The app server never sees those credentials.",
+      note: "This relay maps its devices' incognito IDs to destination credentials. It never sees channel keys or channel IDs. The app server never sees those credentials.",
     });
   },
 });

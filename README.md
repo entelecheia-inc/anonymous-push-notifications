@@ -4,7 +4,7 @@ A working sketch of the protocol in [An Open Letter to Apple and Google: Toward 
 
 ForaTalk is not only that push demo. It is also a sketch of **JavaScript backdoor protection** and of **anonymous chat keyed by cryptic channel IDs**.
 
-The app server can notify a device **without holding a device token** and **without knowing which forum the user is in**. The client is static files, meant to be opened as `file://` or zipped and shared, so a compromised server cannot plant a script in the page. A forum’s name **is** a Bech32 secret (`foratalk1-…`); without that key nobody can read the channel, and the server never sees it.
+The app server notifies exactly the members of a forum **without holding a device token** and **without knowing who the members are**. The client is static files, meant to be opened as `file://` or zipped and shared, so a compromised server cannot plant a script in the page. A forum’s name **is** a Bech32 secret (`foratalk1-…`); without that key nobody can read the channel. The server never sees the key, only its SHA-256 hash.
 
 ## Pieces
 
@@ -19,7 +19,9 @@ The app server can notify a device **without holding a device token** and **with
 
 A ForaTalk channel’s name **is** a 32-byte X25519 key. Create a forum and you get a Bech32 address (`foratalk1-…`), the same encoding as modern Bitcoin addresses: lowercase, checksummed, easy to copy. Dashes may be inserted anywhere for readability; they are stripped when the key is read. Share that key; without it you cannot read the channel.
 
-Every connected device receives the same sealed broadcasts. The server only sees an opaque blob. This browser tries each key it holds; envelopes that do not open are dropped.
+Each browser tab makes a random **incognito ID**. Anonymously, it tells the server which relay reaches that ID, and which channels the ID has joined. A channel is named to the server by the SHA-256 hash of its key, so the server can group members without being able to read a message.
+
+A post carries the channel hash and an opaque blob. The server sends the blob to each member of that channel through the member’s relay, and to nobody else. The browser tries each key it holds to open the envelope.
 
 The key in the URL hash (`#foratalk1…`) stays in the browser. It is not sent to the server.
 
@@ -63,37 +65,44 @@ sequenceDiagram
     Note over Relay: Can reach only this device
 ```
 
-### 3. Anonymous “notify me via this relay”
+### 3. Anonymous “notify me via this relay” and “I joined this channel”
 
-A spent token proves the requester was enrolled, not who he is.
+A spent token proves the requester was enrolled, not who he is. The incognito ID tells the server that two requests come from the same member, without naming an account.
 
 ```mermaid
 sequenceDiagram
     participant Page as ForaTalk page
+    participant Relay as Relay N
     participant Server as ForaTalk server
-    Page->>Server: Unused blind token + relay N
-    Note over Server: Valid signature, unknown user
-    Server->>Page: OK
-    Note over Server: Relay N is on the broadcast list
+    Note over Page: Holds a random incognito ID
+    Page->>Relay: Incognito ID + destination credential<br/>+ X25519 public key
+    Page->>Server: Unused blind token + incognito ID + relay N
+    Note over Server: Valid signature, unknown user.<br/>Reach this ID via relay N
+    loop Each forum
+        Page->>Server: Unused blind token + incognito ID<br/>+ SHA-256(forum key)
+        Note over Server: This ID is in this channel
+    end
 ```
+
+The page repeats these announcements each time it connects to DPNS, because it then holds a new destination credential.
 
 ### 4. Send a forum message (dual-signature push)
 
-The ciphertext carries the sender’s real name. The server sees only opaque hex. One server-minted ticket is signed into the authorization; DPNS allows that ticket once per device.
+The ciphertext carries the sender’s real name. The server sees the channel hash and opaque hex. A post does not carry the sender’s incognito ID. One server-minted ticket is signed into the authorization; DPNS allows that ticket once per device.
 
 ```mermaid
 sequenceDiagram
     participant Page as ForaTalk page
     participant Server as ForaTalk server
-    participant Relay as Relays
+    participant Relay as Member's relay
     participant DPNS
-    participant Peer as Other ForaTalk pages
+    participant Peer as Member's page
     Page->>Page: AES-GCM with forum key<br/>(real name + text)
-    Page->>Server: Opaque body + spent blind token
-    Server->>Server: Sign authorization<br/>(app id, expiry, ticket)
-    Server->>Relay: Same blob + same authorization
-    loop Each registered device
-        Relay->>Relay: X25519 + AES-GCM, pad
+    Page->>Server: Channel hash + opaque body<br/>+ spent blind token
+    Server->>Server: Look up the channel's members.<br/>Sign authorization<br/>(app id, expiry, ticket)
+    loop Each member of the channel
+        Server->>Relay: Incognito ID + blob + authorization
+        Relay->>Relay: Find that ID's device.<br/>X25519 + AES-GCM, pad
         Relay->>DPNS: Destination credential + authorization + ciphertext
         Note over DPNS: Verify DPNS dest sig,<br/>server auth sig + ticket
         DPNS->>Peer: WebSocket ciphertext
@@ -110,25 +119,36 @@ flowchart LR
       FK[Forum key]
       DT[Device token]
       BT[Blind tokens]
+      PI[Incognito ID]
     end
     subgraph server [ForaTalk server]
       ID[Username, password hash, real name]
-      RL[Relay numbers]
+      IN[Incognito IDs and their relays]
+      CH[Channel hashes and their members]
       OB[Opaque message blobs]
     end
     subgraph relay [Relay]
-      DC[Destination credentials]
+      DC[Incognito IDs and destination credentials]
     end
     subgraph dpns [DPNS]
       TOK[Device tokens]
       CT[Padded ciphertexts]
     end
     RN -->|inside forum ciphertext| page
-    ID -.->|cannot link to| RL
-    ID -.->|cannot link to| OB
+    ID -.->|cannot link to| IN
+    ID -.->|cannot link to| CH
     DT -->|never sent to| server
     FK -->|never sent to| server
 ```
+
+### What this demo does not hide or protect
+
+- The server sees which incognito IDs share a channel, and every channel one ID has joined. If an ID is ever linked to a person, all of that ID’s memberships are linked to him.
+- The demo runs on one host with no delays. A real client must announce from an IP address the server cannot link to him, and not right after obtaining tokens; otherwise address and timing link the incognito ID to the account.
+- The server cannot check that a member holds the forum key. Anyone enrolled who learns a channel hash can join it and receive its envelopes, though he cannot open them.
+- A relay sees which incognito IDs receive the same blob, so a relay shared by several users learns that they share a channel.
+- An incognito ID is a bearer secret: whoever knows it can redirect its notifications.
+- The server holds memberships in memory and never expires them. After a server restart, restart the whole demo and reload the pages.
 
 ## How to use
 
@@ -164,8 +184,8 @@ node relay/index.js 2
 
 1. In the first window, create an account: username, password, real name. The server sees this and blind-signs tokens.
 2. Click **New forum**. Copy the `foratalk1-…` key (dashes are optional when pasting).
-3. In the second window, create a different account (or log in as someone else). Click **Join** and paste the key.
-4. Send a message. Both windows that hold the key see it, labeled with the sender’s real name. A third window without the key still gets the envelope and cannot open it.
+3. In the second window, create a different account (or log in as someone else). Click **Join** and paste the key. The page tells the server that its incognito ID joined the channel.
+4. Send a message. Both windows that hold the key see it, labeled with the sender’s real name. A third window that has not joined the forum is not notified. The server console shows the anonymous joins, and [`/v1/what-i-know`](http://127.0.0.1:8080/v1/what-i-know) shows what the server holds.
 
 ### Forgot password
 
@@ -183,6 +203,8 @@ npm run delete-user -- alice
 - Destination credentials and send authorizations: Ed25519 (tweetnacl on the Node services)
 - Relay → device envelope: X25519 ECDH + AES-256-GCM, padded to 2048 bytes. The ForaTalk page opens this with `crypto.subtle` (`X25519`)
 - Forum key: a 32-byte X25519 private key, generated in Chrome via Web Crypto, shown as Bech32 (`foratalk1…`). Messages are AES-256-GCM under that key, padded
+- Channel ID: SHA-256 of the 32-byte forum key
+- Incognito ID: 32 random bytes, kept for the browser tab session
 - Unlinkable tokens: textbook RSA blind signatures (not RFC 9474), issued only after username/password/real-name signup
 
 The identified signup is unlinkable from later token spends. Photo upload is not required yet.
