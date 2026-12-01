@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>ForaTalk</title>
+    <link rel="icon" href="favicon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <div id="app">
+      <aside class="rail">
+        <div class="brand">
+          <h1>ForaTalk</h1>
+          <p>anonymous forums</p>
+        </div>
+        <div class="actions">
+          <button class="primary" id="btn-new">New forum</button>
+          <button id="btn-join">Join</button>
+        </div>
+        <div class="channels" id="channels"></div>
+        <div class="status" id="status"></div>
+      </aside>
+      <main class="main">
+        <div class="forum-head" id="head">
+          <h2>No forum open</h2>
+          <div class="sub">Create a forum and share the key. The server never sees it.</div>
+        </div>
+        <div class="messages" id="messages">
+          <div class="empty">
+            A forum’s name is a 32-byte X25519 key, shown as a Bech32 address
+            (foratalk1-…). Dashes are for reading; they are ignored. Anyone
+            with that key can read the broadcast. Everyone receives the same
+            sealed envelopes; only the key opens them.
+          </div>
+        </div>
+        <form class="compose" id="compose">
+          <input id="draft" autocomplete="off" placeholder="Write to this forum…" disabled />
+          <button class="primary" type="submit" disabled id="send">Send</button>
+        </form>
+      </main>
+      <aside class="inspector">
+        <h3>This device</h3>
+        <pre class="know" id="device-know"></pre>
+        <h3>Protocol</h3>
+        <pre class="log" id="log"></pre>
+      </aside>
+    </div>
+
+    <div class="gate" id="gate">
+      <div class="dialog">
+        <h2>Prove who you are</h2>
+        <p>
+          The server sees this once. It then blind-signs server tokens so later
+          requests cannot be linked to you. People in a forum see your real
+          name.
+        </p>
+        <form id="signup-form">
+          <label>Username <input name="username" required autocomplete="username" /></label>
+          <label>Password <input name="password" type="password" required autocomplete="new-password" /></label>
+          <label>Real name <input name="real_name" required autocomplete="name" /></label>
+          <button class="primary" type="submit">Create account</button>
+        </form>
+        <p class="or">Already enrolled? Log in to get more server tokens.</p>
+        <form id="login-form">
+          <label>Username <input name="username" required autocomplete="username" /></label>
+          <label>Password <input name="password" type="password" required autocomplete="current-password" /></label>
+          <button type="submit">Log in</button>
+        </form>
+        <p class="gate-error" id="gate-error"></p>
+      </div>
+    </div>
+
+    <div class="modal" id="modal">
+      <div class="dialog">
+        <h2 id="modal-title">Forum key</h2>
+        <p id="modal-copy"></p>
+        <textarea id="modal-value" rows="3"></textarea>
+        <div class="row">
+          <button type="button" id="modal-cancel">Close</button>
+          <button type="button" class="primary" id="modal-ok">OK</button>
+        </div>
+      </div>
+    </div>
+
+    <script src="config.js"></script>
+    <script src="crypto.js"></script>
+    <script src="app.js"></script>
+  </body>
+</html>
