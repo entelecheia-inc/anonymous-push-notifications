@@ -2,7 +2,9 @@
 
 A working sketch of the protocol in [An Open Letter to Apple and Google: Toward Anonymous Push Notifications](https://entelecheia.borisreitman.com/engineering/anonymous-mobile-notifications/).
 
-The app server can notify a device **without holding a device token** and **without knowing which forum the user is in**.
+ForaTalk is not only that push demo. It is also a sketch of **JavaScript backdoor protection** and of **anonymous chat keyed by cryptic channel IDs**.
+
+The app server can notify a device **without holding a device token** and **without knowing which forum the user is in**. The client is static files, meant to be opened as `file://` or zipped and shared, so a compromised server cannot plant a script in the page. A forum’s name **is** a Bech32 secret (`foratalk1-…`); without that key nobody can read the channel, and the server never sees it.
 
 ## Pieces
 
@@ -141,6 +143,10 @@ Open the static page in Chrome as a file (two windows, two people):
 `file:///…/anonymous-push/foratalk/index.html`
 
 The demo process prints the exact `file://` URL. You can also open [http://127.0.0.1:8080](http://127.0.0.1:8080).
+
+`file://` keeps the page and its scripts on disk, so a compromised ForaTalk server cannot plant a JavaScript backdoor in the client. That only holds if every JS resource is a local file you already trust, or is loaded with [Subresource Integrity](https://developer.mozilla.org/en-US/docs/Web/Security/Subresource_Integrity); a script fetched from the network without an integrity hash can still be swapped.
+
+`foratalk/` is only those static files. Zip that folder and send it; the other person opens `index.html` as `file://`. That is a trusted client, not the chat. The forum is the `foratalk1-…` key — send that separately. Both people still need DPNS, the relays, and the ForaTalk server. This demo’s `config.js` points at `127.0.0.1`, so a zip on another machine will not reach these backends unless he changes those URLs, or they both run `npm run demo` on the same host.
 
 Start more relays with `RELAY_COUNT=5 npm run demo`, or individually:
 
