@@ -1,6 +1,7 @@
 {
   "name": "anonymous-push",
   "private": true,
+  "license": "MIT",
   "description": "Anonymous push notifications demo: DPNS, relays, and ForaTalk group chat",
   "scripts": {
     "demo": "node scripts/demo.js",
