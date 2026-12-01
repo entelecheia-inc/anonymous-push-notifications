@@ -53,11 +53,11 @@ sequenceDiagram
     Page->>Server: Sign up (username, password, real name)
     Note over Server: Identity is known
     Server->>Page: Session
-    Page->>Page: Create tokens, blind them
+    Note over Page: Create tokens, blind them
     Page->>Server: Blind-sign (session + blinded tokens)
     Note over Server: Signs without seeing tokens
     Server->>Page: Blind signatures
-    Page->>Page: Unblind and store tokens
+    Note over Page: Unblind and store tokens
 ```
 
 ### 2. Device registers with DPNS and picks a relay
@@ -95,8 +95,8 @@ sequenceDiagram
     Server->>Page: Blind signature
     Note over Page: Unblind: the permit
     loop Each forum
-        Page->>Page: Incognito ID =<br/>SHA-256(user seed, forum key)<br/>Device ID = SHA-256(device seed,<br/>device token, forum key)
-        Page->>Page: Seal for relay N:<br/>destination credential<br/>+ permit + public key
+        Note over Page: Incognito ID =<br/>SHA-256(user seed, forum key)<br/>Device ID = SHA-256(device seed,<br/>device token, forum key)
+        Note over Page: Seal for relay N:<br/>destination credential<br/>+ permit + public key
         Page->>Server: Unused blind token + incognito ID<br/>+ device ID + SHA-256(forum key)<br/>+ relay N + sealed destination
         Note over Server: Valid signature, unknown user.<br/>This ID is in this channel and has<br/>this device, reachable via relay N
     end
@@ -115,17 +115,17 @@ sequenceDiagram
     participant Relay as Device's relay
     participant DPNS
     participant Peer as Member's device
-    Page->>Page: AES-GCM with forum key<br/>(real name + text)
+    Note over Page: AES-GCM with forum key<br/>(real name + text)
     Page->>Server: Channel hash + opaque body<br/>+ spent blind token
-    Server->>Server: Look up the channel's members.<br/>Sign authorization<br/>(app id, expiry, ticket)
+    Note over Server: Look up the channel's members.<br/>Sign authorization<br/>(app id, expiry, ticket)
     loop Each device of each member
-        Server->>Server: Sign device ID, number,<br/>time and blob
+        Note over Server: Sign device ID, number,<br/>time and blob
         Server->>Relay: Sealed destination + blob<br/>+ blob signature + authorization
-        Relay->>Relay: Open the sealed destination.<br/>Encrypt blob + its signature<br/>(X25519 + AES-GCM), pad
+        Note over Relay: Open the sealed destination.<br/>Encrypt blob + its signature<br/>(X25519 + AES-GCM), pad
         Relay->>DPNS: Destination credential + permit<br/>+ authorization + ciphertext
         Note over DPNS: Verify DPNS dest sig,<br/>permit for this token,<br/>server auth sig + ticket
         DPNS->>Peer: WebSocket ciphertext
-        Peer->>Peer: Open box. Verify server<br/>signature, time and number.<br/>Try forum keys
+        Note over Peer: Open box. Verify server<br/>signature, time and number.<br/>Try forum keys
     end
 ```
 
@@ -134,7 +134,7 @@ sequenceDiagram
 ```mermaid
 flowchart LR
     subgraph page [ForaTalk page]
-      RN[Real name]
+      RN[Real name<br/>inside forum ciphertext]
       FK[Forum key]
       DT[Device token]
       BT[Blind tokens]
@@ -154,10 +154,10 @@ flowchart LR
       PK[Permits, and the app's keys]
       CT[Padded ciphertexts]
     end
-    RN -->|inside forum ciphertext| page
     ID -.->|cannot link to| CH
     DT -->|never sent to| server
     FK -->|never sent to| server
+    style RN fill:#fff5ad,stroke:#aaaa33,color:#333
 ```
 
 ### What this demo does not hide or protect
