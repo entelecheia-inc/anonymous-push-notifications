@@ -7,6 +7,7 @@ const {
   newSignKeyJSON,
   signKeyPairFromJSON,
   signAuthorization,
+  signNotification,
 } = require("../shared/protocol");
 const {
   loadOrCreateRSA,
@@ -32,13 +33,20 @@ const signJSON = loadOrCreateJSON(path.join(ROOT, "data", "server-ed25519.json")
 const keys = signKeyPairFromJSON(signJSON);
 const rsaFile = loadOrCreateRSA(path.join(ROOT, "data", "server-rsa.json"));
 const rsa = rsaParts(rsaFile);
+// A separate key, so that a blind-signed permit can never pass as an auth token.
+const permitRsa = rsaParts(loadOrCreateRSA(path.join(ROOT, "data", "server-permit-rsa.json")));
 
 const relays = new Map(); // id -> url
-const members = new Map(); // incognito ID -> relay id
-const channels = new Map(); // channel ID (SHA-256 of the channel key) -> Set of incognito IDs
+// channel ID (SHA-256 of the channel key)
+//   -> member's incognito ID -> that member's device ID
+//   -> { relayId, sealed, since, sent, accepted }
+// A device ID is a salted hash of the device token. The sealed destination holds the
+// token, encrypted for the relay, so this server cannot read it.
+const channels = new Map();
 const usedTokens = new Set();
 const sessions = new Map(); // session -> username
 let messagesRelayed = 0;
+let permitsSigned = 0;
 
 function hashPassword(password, salt) {
   const s = salt || crypto.randomBytes(16).toString("hex");
@@ -136,28 +144,56 @@ function isId(value) {
   return typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
 }
 
-// Logs and reports show a prefix: whoever knows a full incognito ID can redirect it.
+// Logs and reports show a prefix: the full IDs are what authorizes changes to them.
 function short(id) {
   return id.slice(0, 12);
 }
 
-// Notify every member of the channel through the relay that member asked for.
+// How many notifications the server sent a device, and how many its relay claimed to deliver.
+function counts({ since, sent, accepted }) {
+  return { since, sent, accepted };
+}
+
+// Notify every device of every member, each through the relay that device asked for.
 async function notifyChannel(channelId, body) {
   const targets = [...(channels.get(channelId) || [])]
-    .map((incognitoId) => ({ incognitoId, url: relays.get(members.get(incognitoId)) }))
+    .flatMap(([incognitoId, devices]) =>
+      [...devices].map(([deviceId, device]) => ({
+        incognitoId,
+        deviceId,
+        device,
+        url: relays.get(device.relayId),
+      }))
+    )
     .filter((t) => t.url);
   const authorization = signAuthorization(keys.secretKey, APP_ID, AUTH_TTL);
+  const message = fromHex(body);
   const results = await Promise.all(
-    targets.map(({ incognitoId, url }) =>
-      postJSON(`${url}/v1/notify`, { to: incognitoId, body, authorization })
-        .then(() => true)
-        .catch((err) => {
-          console.log(`foratalk-server: notify ${short(incognitoId)} failed: ${err.message}`);
-          return false;
+    targets.map(({ incognitoId, deviceId, device, url }) => {
+      // Signed per device: covers the content and numbers it, so that a relay cannot write,
+      // redirect or repeat a notification, and the device can tell when one is missing.
+      device.sent += 1;
+      const to = { deviceId, since: device.since, seq: device.sent };
+      const signed = signNotification(keys.secretKey, APP_ID, message, to);
+      const request = { sealed_destination: device.sealed, body, signed, authorization };
+      return postJSON(`${url}/v1/notify`, request)
+        .then(() => {
+          device.accepted += 1;
+          return true;
         })
-    )
+        .catch((err) => {
+          console.log(
+            `foratalk-server: notify device ${short(deviceId)} of ${short(incognitoId)} failed: ${err.message}`
+          );
+          return false;
+        });
+    })
   );
-  return { members: targets.length, delivered: results.filter(Boolean).length };
+  return {
+    members: new Set(targets.map((t) => t.incognitoId)).size,
+    devices: targets.length,
+    delivered: results.filter(Boolean).length,
+  };
 }
 
 const MIME = {
@@ -266,15 +302,38 @@ const httpServer = createServer({
     console.log(`foratalk-server: blind-signed ${signatures.length} tokens for ${who.username}`);
     json(res, 200, { signatures });
   },
-  "POST /v1/register-relay": async (req, res) => {
+  // The blinded value hides a device token: this signs a right to notify an unknown device.
+  "POST /v1/permit": async (req, res) => {
+    const body = await readJSON(req);
+    if (typeof body.blinded !== "string" || !/^[0-9a-f]{1,1024}$/.test(body.blinded)) {
+      error(res, 400, "blinded must be hex");
+      return;
+    }
+    try {
+      consumeAuthToken(body);
+    } catch (err) {
+      error(res, err.status || 400, err.message);
+      return;
+    }
+    const signature = signBlinded(permitRsa, body.blinded);
+    permitsSigned += 1;
+    console.log("foratalk-server: blind-signed a permit for an unknown device");
+    json(res, 200, { blind_signature: signature });
+  },
+  "POST /v1/join-channel": async (req, res) => {
     const body = await readJSON(req);
     const relayId = String(body.relay_id || "");
     if (!relays.has(relayId)) {
       error(res, 400, "unknown relay");
       return;
     }
-    if (!isId(body.incognito_id)) {
-      error(res, 400, "incognito_id must be 32 bytes of hex");
+    if (!isId(body.incognito_id) || !isId(body.device_id) || !isId(body.channel_id)) {
+      error(res, 400, "incognito_id, device_id and channel_id must be 32 bytes of hex");
+      return;
+    }
+    const sealed = body.sealed_destination;
+    if (typeof sealed !== "string" || !/^[0-9a-f]{1,4096}$/.test(sealed)) {
+      error(res, 400, "sealed_destination must be hex, at most 4096 characters");
       return;
     }
     try {
@@ -283,30 +342,20 @@ const httpServer = createServer({
       error(res, err.status || 400, err.message);
       return;
     }
-    members.set(body.incognito_id, relayId);
-    console.log(
-      `foratalk-server: anonymous ${short(body.incognito_id)} is reachable via relay ${relayId}`
-    );
-    json(res, 200, { ok: true, relay_id: relayId });
-  },
-  "POST /v1/join-channel": async (req, res) => {
-    const body = await readJSON(req);
-    if (!isId(body.incognito_id) || !isId(body.channel_id)) {
-      error(res, 400, "incognito_id and channel_id must be 32 bytes of hex");
-      return;
+    if (!channels.has(body.channel_id)) channels.set(body.channel_id, new Map());
+    const members = channels.get(body.channel_id);
+    if (!members.has(body.incognito_id)) members.set(body.incognito_id, new Map());
+    const devices = members.get(body.incognito_id);
+    if (!devices.has(body.device_id)) {
+      const since = Math.floor(Date.now() / 1000);
+      devices.set(body.device_id, { since, sent: 0, accepted: 0 });
     }
-    try {
-      consumeAuthToken(body);
-    } catch (err) {
-      error(res, err.status || 400, err.message);
-      return;
-    }
-    if (!channels.has(body.channel_id)) channels.set(body.channel_id, new Set());
-    channels.get(body.channel_id).add(body.incognito_id);
+    // Joining again changes how the device is reached and keeps its count.
+    const device = Object.assign(devices.get(body.device_id), { relayId, sealed });
     console.log(
-      `foratalk-server: anonymous ${short(body.incognito_id)} joined channel ${short(body.channel_id)}`
+      `foratalk-server: anonymous ${short(body.incognito_id)} in channel ${short(body.channel_id)} has device ${short(body.device_id)} via relay ${relayId}`
     );
-    json(res, 200, { ok: true });
+    json(res, 200, { ok: true, ...counts(device) });
   },
   "POST /v1/messages": async (req, res) => {
     const body = await readJSON(req);
@@ -314,8 +363,8 @@ const httpServer = createServer({
       error(res, 400, "channel_id must be 32 bytes of hex");
       return;
     }
-    if (typeof body.body !== "string" || !body.body.length) {
-      error(res, 400, "opaque body required");
+    if (typeof body.body !== "string" || !/^(?:[0-9a-f]{2}){1,1900}$/.test(body.body)) {
+      error(res, 400, "opaque body required: hex, at most 1900 bytes");
       return;
     }
     try {
@@ -325,12 +374,12 @@ const httpServer = createServer({
       return;
     }
     const result = await notifyChannel(body.channel_id, body.body);
-    if (!result.members) {
+    if (!result.devices) {
       error(res, 404, "no reachable members in this channel");
       return;
     }
     messagesRelayed += 1;
-    // Counts only: a poster must not learn the members' incognito IDs.
+    // Counts only: a poster must not learn the members' IDs.
     json(res, 200, { ok: true, ...result });
   },
   "GET /v1/what-i-know"(req, res) {
@@ -339,15 +388,21 @@ const httpServer = createServer({
       channel_keys: [],
       device_tokens: [],
       relays_announced: [...relays.keys()],
-      incognito_members: [...members].map(([id, relay]) => ({ incognito_id: short(id), relay })),
-      channels: [...channels].map(([id, set]) => ({
+      channels: [...channels].map(([id, members]) => ({
         channel_id: short(id),
-        members: [...set].map(short),
+        members: [...members].map(([member, devices]) => ({
+          incognito_id: short(member),
+          devices: [...devices].map(([device, { relayId }]) => ({
+            device_id: short(device),
+            relay: relayId,
+          })),
+        })),
       })),
       messages_relayed: messagesRelayed,
+      permits_signed_blind: permitsSigned,
       spent_auth_tokens: usedTokens.size,
       identified_users: publicIdentities(),
-      note: "Signup names are known here. This server knows which incognito IDs share a channel and which relay reaches each one. Blind tokens carry no account, so they do not link an incognito ID to a name. Channel keys and device tokens never arrive.",
+      note: "Signup names are known here. This server knows which incognito IDs are in each channel, the devices under each ID, and which relay reaches each device. Incognito IDs and device IDs differ from channel to channel. A device ID is a salted hash of a device token, which this server cannot recover. Each device's destination is stored sealed for its relay. Blind tokens carry no account, so they do not link an incognito ID to a name. Channel keys and device tokens never arrive.",
     });
   },
 });
@@ -369,8 +424,9 @@ async function registerWithDpns() {
     await postJSON(`${DPNS_URL}/v1/register-app`, {
       app_id: APP_ID,
       verify_key: hex(keys.publicKey),
+      permit_key: publicJSON(permitRsa),
     });
-    console.log("foratalk-server: registered verification key with dpns");
+    console.log("foratalk-server: registered verification and permit keys with dpns");
   } catch (err) {
     setTimeout(registerWithDpns, 400);
   }

@@ -10,8 +10,8 @@ The app server notifies exactly the members of a forum **without holding a devic
 
 | Folder | Role |
 | --- | --- |
-| `dpns/` | **Device Push Notification Service** — websocket APNs stand-in |
-| `relay/` | Numbered relays (`1`, `2`, `3`, …). Users pick one at random |
+| `dpns/` | **Device Push Notification Service** — websocket APNs stand-in. Delivers to a device only with the server’s permit for it |
+| `relay/` | Numbered relays (`1`, `2`, `3`, …). Each device picks one at random. A relay stores no devices; it opens a sealed destination and forwards to DPNS |
 | `server/` | ForaTalk app server. Never sees device tokens or channel keys |
 | `foratalk/` | The “phone”: a webpage that is both the device and the ForaTalk client |
 
@@ -19,15 +19,28 @@ The app server notifies exactly the members of a forum **without holding a devic
 
 A ForaTalk channel’s name **is** a 32-byte X25519 key. Create a forum and you get a Bech32 address (`foratalk1-…`), the same encoding as modern Bitcoin addresses: lowercase, checksummed, easy to copy. Dashes may be inserted anywhere for readability; they are stripped when the key is read. Share that key; without it you cannot read the channel.
 
-Each browser tab makes a random **incognito ID**. Anonymously, it tells the server which relay reaches that ID, and which channels the ID has joined. A channel is named to the server by the SHA-256 hash of its key, so the server can group members without being able to read a message.
+A user and his devices are named separately. For each channel, a member has one **incognito ID**, and each of his devices has its own **device ID**. Both are hashes:
 
-A post carries the channel hash and an opaque blob. The server sends the blob to each member of that channel through the member’s relay, and to nobody else. The browser tries each key it holds to open the envelope.
+- **Incognito ID** = SHA-256(user seed ‖ channel key). The seed belongs to the user. The browser keeps one per username in `localStorage`, so every tab signed in as him has the same incognito ID in a channel.
+- **Device ID** = SHA-256(device seed ‖ device token ‖ channel key). The device token is the real device ID, which DPNS issues; the server never sees it. A tab stands for one device running one copy of the app, with its own device token and seed.
+
+The server can keep track of each device by its device ID, but cannot link that hash to the device token. The seed is what protects the link: DPNS knows every token, so a hash of the token alone, or one that anyone else could recompute, could be matched to it. The channel key makes the ID differ between channels.
+
+The right to notify a device is a **permit**: the server’s signature over that device’s token, made with [blind signing](https://www.rfc-editor.org/rfc/rfc9474.html). The device blinds the token, the server signs without seeing it, and the device removes the blinding. DPNS delivers only if the permit is signed for the very token it is asked to push to. The server grants the right without learning which device holds it, and cannot match the finished permit with what it signed.
+
+A device ID cannot be used to reach a device. For that, the device encrypts its destination credential, permit and public key to its relay’s public key, and gives the server this **sealed destination**. The server cannot open it, and sends it back with every notification. The relay opens it, encrypts the notification for the device, forwards it to DPNS, and keeps nothing. Encryption is randomized, so the sealed destinations of one device cannot be matched across channels. DPNS never sees a device ID or a sealed destination.
+
+Each device anonymously tells the server that it belongs to this incognito ID in this channel, which relay reaches it, and the sealed destination to send there. A channel is named to the server by the SHA-256 hash of its key, so the server can group members without being able to read a message.
+
+Push notifications go to devices. A post carries the channel hash and an opaque blob, and the server sends the blob to every device listed under every member of that channel, each through its own relay, and to nobody else. The browser tries each key it holds to open the envelope.
+
+A device checks what its relay delivers. The server numbers the notifications it sends each device ID, and signs each number together with the device ID, the time and the message. The app rejects anything the server did not sign for it, and any number it has already seen. A skipped number shows that something is missing. When a device joins a forum again, as it does on each new DPNS connection, the server’s reply says how many it sent that device ID and how many the relay claimed to deliver. If more are missing than the relay admitted failing to deliver, the relay or DPNS is not telling the truth.
 
 The key in the URL hash (`#foratalk1…`) stays in the browser. It is not sent to the server.
 
 ## Implementation flows
 
-APNS would need to issue destination credentials and accept a dual-signature request. DPNS is that clone, over websockets, with the webpage standing in for the phone.
+APNS would need to issue destination credentials and accept a request carrying that credential, a permit and an authorization. DPNS is that clone, over websockets, with the webpage standing in for the phone.
 
 ### 1. Identified signup, then blind-signed tokens
 
@@ -47,9 +60,9 @@ sequenceDiagram
     Page->>Page: Unblind and store tokens
 ```
 
-### 2. Device registers with DPNS and a relay
+### 2. Device registers with DPNS and picks a relay
 
-On page load the ForaTalk server returns how many relays are live (and their URLs). The client picks one at random. The destination credential never goes to the ForaTalk server.
+On page load the ForaTalk server returns how many relays are live (and their URLs). The client picks one at random and asks that relay for its public key. The ForaTalk server receives the destination credential only in sealed form.
 
 ```mermaid
 sequenceDiagram
@@ -59,54 +72,60 @@ sequenceDiagram
     participant Relay as Relay N
     Page->>Server: GET /v1/config
     Server->>Page: relay_count + live relay URLs
-    Page->>DPNS: WebSocket connect
+    Page->>DPNS: WebSocket connect<br/>(with its device token, if it has one)
     DPNS->>Page: Ed25519 destination credential<br/>(device token + expiry)
-    Page->>Relay: Destination credential + X25519 public key
-    Note over Relay: Can reach only this device
+    Page->>Relay: GET /v1/info
+    Relay->>Page: Relay's X25519 public key
+    Note over Page: Seals destinations for this relay
 ```
 
-### 3. Anonymous “notify me via this relay” and “I joined this channel”
+### 3. Anonymous “I joined this channel, notify me via this relay”
 
-A spent token proves the requester was enrolled, not who he is. The incognito ID tells the server that two requests come from the same member, without naming an account.
+A spent token proves the requester was enrolled, not who he is. The incognito ID and the device ID are used in one channel only, so they do not tie that membership to his other channels.
 
 ```mermaid
 sequenceDiagram
     participant Page as ForaTalk page
-    participant Relay as Relay N
     participant Server as ForaTalk server
-    Note over Page: Holds a random incognito ID
-    Page->>Relay: Incognito ID + destination credential<br/>+ X25519 public key
-    Page->>Server: Unused blind token + incognito ID + relay N
-    Note over Server: Valid signature, unknown user.<br/>Reach this ID via relay N
+    participant DPNS
+    Note over Page: Holds the user's seed<br/>and this device's seed
+    Page->>DPNS: GET /v1/permit-key
+    DPNS->>Page: The app's permit key
+    Page->>Server: Unused blind token<br/>+ blinded device token
+    Server->>Page: Blind signature
+    Note over Page: Unblind: the permit
     loop Each forum
-        Page->>Server: Unused blind token + incognito ID<br/>+ SHA-256(forum key)
-        Note over Server: This ID is in this channel
+        Page->>Page: Incognito ID =<br/>SHA-256(user seed, forum key)<br/>Device ID = SHA-256(device seed,<br/>device token, forum key)
+        Page->>Page: Seal for relay N:<br/>destination credential<br/>+ permit + public key
+        Page->>Server: Unused blind token + incognito ID<br/>+ device ID + SHA-256(forum key)<br/>+ relay N + sealed destination
+        Note over Server: Valid signature, unknown user.<br/>This ID is in this channel and has<br/>this device, reachable via relay N
     end
 ```
 
-The page repeats these announcements each time it connects to DPNS, because it then holds a new destination credential.
+The page repeats these announcements each time it connects to DPNS, because it then holds a new destination credential. It keeps its device token across reloads, so its device IDs stay the same.
 
-### 4. Send a forum message (dual-signature push)
+### 4. Send a forum message
 
-The ciphertext carries the sender’s real name. The server sees the channel hash and opaque hex. A post does not carry the sender’s incognito ID. One server-minted ticket is signed into the authorization; DPNS allows that ticket once per device.
+The ciphertext carries the sender’s real name. The server sees the channel hash and opaque hex. A post carries neither the sender’s incognito ID nor his device ID. One server-minted ticket is signed into the authorization; DPNS allows that ticket once per device.
 
 ```mermaid
 sequenceDiagram
     participant Page as ForaTalk page
     participant Server as ForaTalk server
-    participant Relay as Member's relay
+    participant Relay as Device's relay
     participant DPNS
-    participant Peer as Member's page
+    participant Peer as Member's device
     Page->>Page: AES-GCM with forum key<br/>(real name + text)
     Page->>Server: Channel hash + opaque body<br/>+ spent blind token
     Server->>Server: Look up the channel's members.<br/>Sign authorization<br/>(app id, expiry, ticket)
-    loop Each member of the channel
-        Server->>Relay: Incognito ID + blob + authorization
-        Relay->>Relay: Find that ID's device.<br/>X25519 + AES-GCM, pad
-        Relay->>DPNS: Destination credential + authorization + ciphertext
-        Note over DPNS: Verify DPNS dest sig,<br/>server auth sig + ticket
+    loop Each device of each member
+        Server->>Server: Sign device ID, number,<br/>time and blob
+        Server->>Relay: Sealed destination + blob<br/>+ blob signature + authorization
+        Relay->>Relay: Open the sealed destination.<br/>Encrypt blob + its signature<br/>(X25519 + AES-GCM), pad
+        Relay->>DPNS: Destination credential + permit<br/>+ authorization + ciphertext
+        Note over DPNS: Verify DPNS dest sig,<br/>permit for this token,<br/>server auth sig + ticket
         DPNS->>Peer: WebSocket ciphertext
-        Peer->>Peer: Open box, try forum keys
+        Peer->>Peer: Open box. Verify server<br/>signature, time and number.<br/>Try forum keys
     end
 ```
 
@@ -119,23 +138,23 @@ flowchart LR
       FK[Forum key]
       DT[Device token]
       BT[Blind tokens]
-      PI[Incognito ID]
+      PI[User seed and device seed]
+      PM[Permit]
     end
     subgraph server [ForaTalk server]
       ID[Username, password hash, real name]
-      IN[Incognito IDs and their relays]
-      CH[Channel hashes and their members]
+      CH[Channel hashes, member incognito IDs,<br/>device IDs, relays, sealed destinations]
       OB[Opaque message blobs]
     end
     subgraph relay [Relay]
-      DC[Incognito IDs and destination credentials]
+      DC[Its own key pair.<br/>A destination only while forwarding]
     end
     subgraph dpns [DPNS]
       TOK[Device tokens]
+      PK[Permits, and the app's keys]
       CT[Padded ciphertexts]
     end
     RN -->|inside forum ciphertext| page
-    ID -.->|cannot link to| IN
     ID -.->|cannot link to| CH
     DT -->|never sent to| server
     FK -->|never sent to| server
@@ -143,12 +162,24 @@ flowchart LR
 
 ### What this demo does not hide or protect
 
-- The server sees which incognito IDs share a channel, and every channel one ID has joined. If an ID is ever linked to a person, all of that ID’s memberships are linked to him.
-- The demo runs on one host with no delays. A real client must announce from an IP address the server cannot link to him, and not right after obtaining tokens; otherwise address and timing link the incognito ID to the account.
+- The demo runs on one host with no delays, and a page announces its forums back to back through one relay. A real client must announce each forum separately, from an IP address the server cannot link to him, and not right after obtaining tokens; otherwise address and timing link his incognito IDs to each other and to his account.
+- A relay used by one person only would identify him across channels, so it must be shared or reached through a relay group.
+- The page learns a relay’s URL from the server and the relay’s key from that URL, so a dishonest server could list a relay of its own and open the sealed destinations. A real device must get its relay’s address and key from a source the server cannot change.
+- A relay that stores nothing cannot hold notifications or send them on a fixed schedule, the letter’s defense against timing attacks on frequent notifications.
 - The server cannot check that a member holds the forum key. Anyone enrolled who learns a channel hash can join it and receive its envelopes, though he cannot open them.
-- A relay sees which incognito IDs receive the same blob, so a relay shared by several users learns that they share a channel.
-- An incognito ID is a bearer secret: whoever knows it can redirect its notifications.
-- The server holds memberships in memory and never expires them. After a server restart, restart the whole demo and reload the pages.
+- The server sees how many devices are under an incognito ID, and each one’s relay.
+- The user seed stays in one browser. Signing in from another browser or computer makes a new one, so the server counts him as another member. Chrome also gives all `file://` pages one `localStorage`, so another local page opened in the same browser could read the seed.
+- A permit covers one device but not one push. A faulty relay that has seen a permit can pair it with an authorization issued for another push. DPNS does not check content, because it sees only what the relay encrypted, so it delivers whatever the relay attaches. The app rejects what the server did not sign for it within the last minute, and repeats. The relay can still drop or delay notifications.
+- A missing notification does not show who lost it: the relay, DPNS, or a device that was offline (this DPNS holds nothing for later). It is noticed at the next notification or the next join, and nothing resends it. Until then, a loss with nothing after it stays hidden.
+- The page fetches the server’s signing key from the server at the address in its `config.js`. A real app would have the key built in.
+- Each post’s authorization carries a random ticket, which the server creates and DPNS receives. If they cooperate, they can list the device tokens that received one post, and so find the devices in a channel. The letter’s authorization has no ticket.
+- A blind permit cannot be withdrawn on its own. A real server would expire permits by changing its permit key regularly; the demo never changes it.
+- The server must use one permit key for everyone, or the key would mark the device. The page takes the key from DPNS at the address in its own `config.js`, and DPNS must give every device the same one.
+- The demo’s DPNS accepts an app’s keys from anyone who can reach it. A real push service must authenticate whoever registers them.
+- DPNS lets a page keep its device token by presenting it again, so whoever knows a token can take over its connection. A real push service authenticates the device. When a tab is duplicated, the copy takes the token this way and the original becomes a new device.
+- A relay sees a device token each time it opens a sealed destination, and sees which notifications carry the same blob. A relay shared by several users can therefore learn which devices receive the same posts. A faulty relay can record what it sees.
+- Both kinds of ID are bearer secrets: whoever knows an incognito ID can add a device under it, and whoever also knows one of its device IDs can replace that device’s sealed destination.
+- The server holds memberships in memory and never expires them, so a closed tab stays listed and counts as a failed delivery. After a server restart, restart the whole demo and reload the pages.
 
 ## How to use
 
@@ -184,7 +215,7 @@ node relay/index.js 2
 
 1. In the first window, create an account: username, password, real name. The server sees this and blind-signs tokens.
 2. Click **New forum**. Copy the `foratalk1-…` key (dashes are optional when pasting).
-3. In the second window, create a different account (or log in as someone else). Click **Join** and paste the key. The page tells the server that its incognito ID joined the channel.
+3. In the second window, create a different account (or log in as someone else). Click **Join** and paste the key. The page tells the server that this device belongs to its user’s incognito ID in the channel. A further window signed in as the same user, once it joins the forum, is a second device under the same incognito ID, and both are notified.
 4. Send a message. Both windows that hold the key see it, labeled with the sender’s real name. A third window that has not joined the forum is not notified. The server console shows the anonymous joins, and [`/v1/what-i-know`](http://127.0.0.1:8080/v1/what-i-know) shows what the server holds.
 
 ### Forgot password
@@ -202,9 +233,13 @@ npm run delete-user -- alice
 
 - Destination credentials and send authorizations: Ed25519 (tweetnacl on the Node services)
 - Relay → device envelope: X25519 ECDH + AES-256-GCM, padded to 2048 bytes. The ForaTalk page opens this with `crypto.subtle` (`X25519`)
+- Sealed destination: the same construction under the relay’s X25519 key, padded to 1536 bytes. Each relay keeps its key pair in `data/`
+- Notification signature: the server’s Ed25519 signature over `notification|app|device ID|since|number|time|message`, carried inside the relay’s encryption (`since` is when the server began counting). The page rejects a time more than 60 seconds off
+- Permit: textbook RSA blind signature over `permit|app|device token`, under a key separate from the one for unlinkable tokens
 - Forum key: a 32-byte X25519 private key, generated in Chrome via Web Crypto, shown as Bech32 (`foratalk1…`). Messages are AES-256-GCM under that key, padded
 - Channel ID: SHA-256 of the 32-byte forum key
-- Incognito ID: 32 random bytes, kept for the browser tab session
+- Incognito ID: SHA-256(user seed ‖ forum key); the seed is 32 random bytes kept per username in the browser’s `localStorage`
+- Device ID: SHA-256(device seed ‖ device token ‖ forum key); the seed is 32 random bytes kept for the browser tab session
 - Unlinkable tokens: textbook RSA blind signatures (not RFC 9474), issued only after username/password/real-name signup
 
 The identified signup is unlinkable from later token spends. Photo upload is not required yet.

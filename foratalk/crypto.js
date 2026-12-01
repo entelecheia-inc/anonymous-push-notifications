@@ -2,6 +2,7 @@
    Forum keys are shown as Bech32 (same encoding as modern Bitcoin addresses). */
 
 const CHANNEL_PAD = 1024;
+const DEST_PAD = 1536;
 const X25519_PKCS8_PREFIX = Uint8Array.from([
   0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x6e, 0x04, 0x22, 0x04, 0x20,
 ]);
@@ -94,6 +95,15 @@ async function channelId(key) {
   return hex(new Uint8Array(digest));
 }
 
+// An ID for use in one channel, as a hash of 32-byte parts:
+//   incognito ID = (user seed, channel key)
+//   device ID    = (device seed, device token, channel key)
+// Without the seed, an ID cannot be matched to a device token or to IDs in other channels.
+async function scopedId(...parts) {
+  const digest = await crypto.subtle.digest("SHA-256", concat(...parts));
+  return hex(new Uint8Array(digest));
+}
+
 async function encryptChannel(key, obj) {
   const padded = pad(utf8(JSON.stringify(obj)), CHANNEL_PAD);
   const iv = randomBytes(12);
@@ -134,6 +144,55 @@ async function openNotification(deviceSecret, ciphertextHex) {
     await crypto.subtle.decrypt({ name: "AES-GCM", iv }, aes, ct)
   );
   return hex(unpad(padded));
+}
+
+// Encrypt for the holder of an X25519 key: eph_pub || iv || ciphertext || tag.
+async function sealFor(recipientPub, plaintext, size) {
+  const eph = await crypto.subtle.generateKey({ name: "X25519" }, false, ["deriveBits"]);
+  const pub = await importX25519Public(recipientPub);
+  const bits = await crypto.subtle.deriveBits(
+    { name: "X25519", public: pub },
+    eph.privateKey,
+    256
+  );
+  const aes = await importAesKey(new Uint8Array(bits), ["encrypt"]);
+  const iv = randomBytes(12);
+  const ct = new Uint8Array(
+    await crypto.subtle.encrypt({ name: "AES-GCM", iv }, aes, pad(plaintext, size))
+  );
+  const ephPub = new Uint8Array(await crypto.subtle.exportKey("raw", eph.publicKey));
+  return concat(ephPub, iv, ct);
+}
+
+const MAX_NOTIFICATION_AGE = 60;
+
+// A notification is sent_at (4 bytes) || since (4) || seq (4) || server signature (64) ||
+// message. Accepts a message the server signed recently for one of these device IDs.
+// Only the app can check this: DPNS sees ciphertext.
+async function verifyNotification(serverKey, appId, packedHex, deviceIds) {
+  const packed = fromHex(packedHex);
+  if (packed.length <= 76) throw new Error("notification too short");
+  const head = new DataView(packed.buffer);
+  const [sentAt, since, seq] = [0, 4, 8].map((at) => head.getUint32(at));
+  const message = packed.slice(76);
+  const key = await crypto.subtle.importKey("raw", serverKey, { name: "Ed25519" }, false, [
+    "verify",
+  ]);
+  for (const deviceId of deviceIds) {
+    const signed = utf8(`notification|${appId}|${deviceId}|${since}|${seq}|${sentAt}|`);
+    const ok = await crypto.subtle.verify(
+      { name: "Ed25519" },
+      key,
+      packed.slice(12, 76),
+      concat(signed, message)
+    );
+    if (!ok) continue;
+    if (Math.abs(Math.floor(Date.now() / 1000) - sentAt) > MAX_NOTIFICATION_AGE) {
+      throw new Error("notification is stale");
+    }
+    return { message: hex(message), deviceId, since, seq };
+  }
+  throw new Error("server signature invalid");
 }
 
 function hexToBigInt(h) {
@@ -292,6 +351,27 @@ function parseChannelKey(input) {
   if (decoded.hrp !== CHANNEL_HRP) throw new Error("not a ForaTalk key");
   if (decoded.bytes.length !== 32) throw new Error("ForaTalk key must be 32 bytes");
   return hex(decoded.bytes);
+}
+
+// A permit is the server's blind signature over a device token: the right to notify that
+// device, granted by a server that never sees which device it is.
+function permitHash(appId, deviceToken) {
+  return hashTokenInt(utf8(`permit|${appId}|${deviceToken}`));
+}
+
+async function newPermitRequest(key, appId, deviceToken) {
+  const n = hexToBigInt(key.n);
+  const r = randomCoprime(n);
+  const m = await permitHash(appId, deviceToken);
+  return {
+    blinded: bigIntToHex((modPow(r, hexToBigInt(key.e), n) * m) % n),
+    unblind: (signed) => bigIntToHex((hexToBigInt(signed) * modInv(r, n)) % n),
+  };
+}
+
+async function permitValid(key, appId, deviceToken, permit) {
+  const got = modPow(hexToBigInt(permit), hexToBigInt(key.e), hexToBigInt(key.n));
+  return got === (await permitHash(appId, deviceToken));
 }
 
 async function enrollTokens(serverUrl, count, session) {

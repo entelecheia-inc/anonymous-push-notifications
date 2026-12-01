@@ -1,4 +1,8 @@
 const STORE = "foratalk-v2";
+// DPNS close code: a newer connection presented the same device token.
+const TOKEN_TAKEN = 4000;
+// How long to let a notification arrive before calling it missing.
+const GRACE_MS = 3000;
 
 const state = {
   config: null,
@@ -8,9 +12,13 @@ const state = {
   box: null,
   dest: null,
   relayId: null,
-  incognitoId: "",
-  // What the server has been told over the current DPNS connection.
-  link: { registered: false, joined: new Set() },
+  deviceSeed: "",
+  deviceToken: "",
+  permit: "",
+  // Forums announced over the current DPNS connection: channel key -> { incognitoId, deviceId }.
+  joined: new Map(),
+  // The server's numbered notifications: "device ID|since" -> { highest, missing }.
+  streams: {},
   tokens: [],
   channels: [],
   active: null,
@@ -34,7 +42,10 @@ function load() {
     state.active = raw.active || null;
     state.messages = raw.messages || {};
     state.relayId = raw.relayId || null;
-    state.incognitoId = raw.incognitoId || "";
+    state.deviceSeed = raw.deviceSeed || "";
+    state.deviceToken = raw.deviceToken || "";
+    state.permit = raw.permit || "";
+    state.streams = raw.streams || {};
     if (raw.box) {
       state.box = {
         publicKey: fromHex(raw.box.publicKey),
@@ -58,7 +69,10 @@ function save() {
       active: state.active,
       messages: state.messages,
       relayId: state.relayId,
-      incognitoId: state.incognitoId,
+      deviceSeed: state.deviceSeed,
+      deviceToken: state.deviceToken,
+      permit: state.permit,
+      streams: state.streams,
       box: state.box && {
         publicKey: hex(state.box.publicKey),
         secretKey: hex(state.box.secretKey),
@@ -89,9 +103,10 @@ function renderStatus() {
     } live</div>
     <div>Relay ${state.relayId || "—"}</div>
     <div>${escapeHtml(state.realName || "not enrolled")}</div>
-    <div>Forums joined ${state.link.joined.size}/${state.channels.length}</div>
+    <div>Forums joined ${state.joined.size}/${state.channels.length}</div>
     <div>Server tokens ${state.tokens.length}</div>
     <div>Envelopes ${state.envelopes.opened}/${state.envelopes.received} opened</div>
+    <div>Missing notifications ${missingCount()}</div>
   `;
 }
 
@@ -173,12 +188,15 @@ function renderLog() {
 
 function renderDevice() {
   const dest = state.dest;
+  const ids = state.joined.get(state.active);
+  const show = (id) => (id ? id.slice(0, 12) + "…" : "(not announced)");
   document.getElementById("device-know").textContent = [
     `username: ${state.username || "(none)"}`,
     `real name: ${state.realName || "(none)"}`,
     `device token: ${dest ? dest.device_token.slice(0, 16) + "…" : "(none yet)"}`,
-    `token held by: DPNS + your relay, never the ForaTalk server`,
-    `incognito ID: ${state.incognitoId.slice(0, 12)}… (sent without your name)`,
+    `token held by: DPNS; sealed for your relay`,
+    `your ID here: ${show(ids && ids.incognitoId)}`,
+    `server's ID for device: ${show(ids && ids.deviceId)}`,
     `box public key: ${state.box ? hex(state.box.publicKey).slice(0, 16) + "…" : ""}`,
   ].join("\n");
 }
@@ -286,20 +304,38 @@ async function pickRelay() {
   return choice;
 }
 
-async function registerDestination(relay) {
-  await fetch(relay.url + "/v1/destination", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      destination: state.dest,
-      incognito_id: state.incognitoId,
-      box_public_key: hex(state.box.publicKey),
-    }),
-  }).then(async (res) => {
-    const body = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(body.error || "relay rejected destination");
-  });
-  log(`gave destination credential to relay ${relay.id} (not the server)`, "ok");
+// The permit key comes from DPNS, at the address in the local config.js: DPNS gives every
+// device the same key, so the server cannot mark this device with a key of its own.
+async function ensurePermit() {
+  const { app_id: appId, dpns_http: dpns } = window.FORATALK_CONFIG;
+  const token = state.dest.device_token;
+  const res = await fetch(`${dpns}/v1/permit-key?app_id=${appId}`);
+  const key = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(key.error || "DPNS gave no permit key");
+  if (state.permit && (await permitValid(key, appId, token, state.permit))) return state.permit;
+  const request = await newPermitRequest(key, appId, token);
+  const signed = await spendToken("/v1/permit", { blinded: request.blinded });
+  const permit = request.unblind(signed.blind_signature);
+  if (!(await permitValid(key, appId, token, permit))) {
+    throw new Error("the server's permit does not verify");
+  }
+  state.permit = permit;
+  save();
+  log("spent a server token: permit to notify this device, signed blind", "ok");
+  return permit;
+}
+
+// Seal the destination so that only the relay can read it. The relay's key comes from
+// the relay, never from the server. Each call gives a different result.
+async function sealDestination(relay) {
+  const permit = await ensurePermit();
+  const res = await fetch(relay.url + "/v1/info");
+  const info = await res.json().catch(() => ({}));
+  if (!res.ok || !info.box_public_key) throw new Error(`relay ${relay.id} gave no key`);
+  const destination = utf8(
+    JSON.stringify({ destination: state.dest, permit, box_public_key: hex(state.box.publicKey) })
+  );
+  return hex(await sealFor(fromHex(info.box_public_key), destination, DEST_PAD));
 }
 
 // An anonymous request: a blind token proves enrollment, not who is asking.
@@ -313,45 +349,115 @@ async function spendToken(path, body) {
   });
 }
 
-async function tellServerRelay() {
-  await spendToken("/v1/register-relay", {
-    incognito_id: state.incognitoId,
-    relay_id: state.relayId,
-  });
-  log(`spent a server token: reach my incognito ID via relay ${state.relayId}`, "ok");
+// localStorage is shared by every tab, so this seed identifies the user, not a device.
+// It never leaves this browser.
+function incognitoSeed() {
+  const slot = `${STORE}:seed:${state.username}`;
+  if (!localStorage.getItem(slot)) localStorage.setItem(slot, hex(randomBytes(32)));
+  return fromHex(localStorage.getItem(slot));
 }
 
+function stream(deviceId, since) {
+  const name = `${deviceId}|${since}`;
+  if (!state.streams[name]) state.streams[name] = { highest: 0, missing: [] };
+  return state.streams[name];
+}
+
+function missingCount() {
+  return Object.values(state.streams).reduce((n, s) => n + s.missing.length, 0);
+}
+
+// Every number up to `seq` that has not arrived is missing.
+function expectThrough(s, seq) {
+  while (s.highest < seq) s.missing.push(++s.highest);
+}
+
+// Returns false for a number already seen.
+function recordArrival({ deviceId, since, seq }) {
+  const s = stream(deviceId, since);
+  expectThrough(s, seq - 1);
+  if (seq > s.highest) {
+    s.highest = seq;
+    return true;
+  }
+  const at = s.missing.indexOf(seq);
+  if (at < 0) return false;
+  s.missing.splice(at, 1);
+  return true;
+}
+
+// Report what is missing, after allowing for notifications in flight. `accepted`, known
+// when the server answers a join, shows whether the relay claimed to deliver any of it.
+function reportMissing(deviceId, { since, sent, accepted }) {
+  setTimeout(() => {
+    const s = stream(deviceId, since);
+    expectThrough(s, sent);
+    const missing = s.missing.length;
+    // More are missing than the relay admitted failing to deliver.
+    const denied = accepted === undefined ? 0 : Math.max(0, missing - (sent - accepted));
+    const report = `${missing}/${denied}`;
+    if (missing && report !== s.reported) {
+      const blame = denied ? `; the relay claimed to deliver ${denied} of them` : "";
+      log(`server sent this device ${sent}, ${missing} never arrived${blame}`, "bad");
+    }
+    s.reported = report;
+    save();
+    renderStatus();
+  }, GRACE_MS);
+}
+
+// This device's ID in each of its forums, whether or not the server has confirmed it yet.
+async function myDeviceIds() {
+  if (!state.dest) return [];
+  const seed = fromHex(state.deviceSeed);
+  const token = fromHex(state.dest.device_token);
+  return Promise.all(state.channels.map((keyHex) => scopedId(seed, token, fromHex(keyHex))));
+}
+
+// In each forum the user has one incognito ID and each of his devices has its own device ID,
+// a hash of the real device token. The server learns the two IDs but never the token.
 async function joinChannel(keyHex) {
-  await spendToken("/v1/join-channel", {
-    incognito_id: state.incognitoId,
-    channel_id: await channelId(fromHex(keyHex)),
+  const key = fromHex(keyHex);
+  const incognitoId = await scopedId(incognitoSeed(), key);
+  const deviceId = await scopedId(
+    fromHex(state.deviceSeed),
+    fromHex(state.dest.device_token),
+    key
+  );
+  const relay = await pickRelay();
+  const channel = await channelId(key);
+  const counts = await spendToken("/v1/join-channel", {
+    incognito_id: incognitoId,
+    device_id: deviceId,
+    channel_id: channel,
+    relay_id: relay.id,
+    sealed_destination: await sealDestination(relay),
   });
-  log(`spent a server token: my incognito ID joined #${shortKey(keyHex)}`, "ok");
+  log(
+    `spent a server token: ${incognitoId.slice(0, 8)}… joined #${shortKey(keyHex)} on device ${deviceId.slice(0, 8)}… via relay ${relay.id}`,
+    "ok"
+  );
+  reportMissing(deviceId, counts);
+  return { incognitoId, deviceId };
 }
 
 let syncQueue = Promise.resolve();
 
-// Register the relay, then announce each forum not yet announced. Calls run one at a time.
+// Announce each forum not yet announced. Calls run one at a time.
 function syncServer() {
   syncQueue = syncQueue.then(async () => {
-    const link = state.link;
+    const joined = state.joined;
     if (!state.connected) return;
     try {
-      if (!link.registered) {
-        const relay = await pickRelay();
-        await registerDestination(relay);
-        await tellServerRelay();
-        link.registered = true;
-      }
       for (const keyHex of state.channels) {
-        if (link.joined.has(keyHex)) continue;
-        await joinChannel(keyHex);
-        link.joined.add(keyHex);
+        if (joined.has(keyHex)) continue;
+        joined.set(keyHex, await joinChannel(keyHex));
       }
     } catch (err) {
       log(err.message, "bad");
     }
     renderStatus();
+    renderDevice();
   });
   return syncQueue;
 }
@@ -364,12 +470,21 @@ function connectDpns() {
       // ignore
     }
   }
-  const ws = new WebSocket(state.config.dpns_ws);
+  // Like a phone, the page keeps its device token, so its device IDs outlast a reload.
+  const query = state.deviceToken ? `?token=${state.deviceToken}` : "";
+  const ws = new WebSocket(state.config.dpns_ws + query);
   state.ws = ws;
   ws.onopen = () => log("websocket to DPNS open");
-  ws.onclose = () => {
+  ws.onclose = (ev) => {
+    if (ev.code === TOKEN_TAKEN) {
+      // This tab was duplicated. The copy keeps the device token and the server tokens.
+      state.deviceToken = "";
+      state.tokens = [];
+      save();
+      log("another tab took this device token; becoming a new device");
+    }
     state.connected = false;
-    state.link = { registered: false, joined: new Set() };
+    state.joined = new Map();
     renderStatus();
     log("DPNS websocket closed", "bad");
     setTimeout(connectDpns, 1500);
@@ -379,8 +494,10 @@ function connectDpns() {
     const msg = JSON.parse(ev.data);
     if (msg.type === "credential") {
       state.dest = msg.destination;
+      state.deviceToken = msg.destination.device_token;
+      save();
       state.connected = true;
-      state.link = { registered: false, joined: new Set() };
+      state.joined = new Map();
       log(`DPNS issued destination credential ${msg.destination.device_token.slice(0, 8)}…`);
       render();
       await syncServer();
@@ -390,13 +507,42 @@ function connectDpns() {
   };
 }
 
+// The server's signing key, from the address in the local config.js. A relay has no say
+// in it. A real app would have the key built in.
+let serverKeyRequest = null;
+
+function serverKey() {
+  if (!serverKeyRequest) {
+    serverKeyRequest = fetch(window.FORATALK_CONFIG.server + "/v1/push-key")
+      .then((res) => res.json())
+      .then((body) => fromHex(body.verify_key));
+    serverKeyRequest.catch(() => {
+      serverKeyRequest = null;
+    });
+  }
+  return serverKeyRequest;
+}
+
 async function onNotification(ciphertext) {
   state.envelopes.received += 1;
   let opaque;
   try {
-    opaque = await openNotification(state.box.secretKey, ciphertext);
+    const packed = await openNotification(state.box.secretKey, ciphertext);
+    const signed = await verifyNotification(
+      await serverKey(),
+      window.FORATALK_CONFIG.app_id,
+      packed,
+      await myDeviceIds()
+    );
+    const gaps = missingCount();
+    if (!recordArrival(signed)) throw new Error(`repeat of notification ${signed.seq}`);
+    if (missingCount() > gaps) {
+      reportMissing(signed.deviceId, { since: signed.since, sent: signed.seq });
+    }
+    save();
+    opaque = signed.message;
   } catch (err) {
-    log(`could not open DPNS envelope: ${err.message}`, "bad");
+    log(`rejected a DPNS envelope: ${err.message}`, "bad");
     renderStatus();
     return;
   }
@@ -441,7 +587,7 @@ async function sendMessage(text) {
     body,
   });
   log(
-    `posted sealed message for #${shortKey(keyHex)}, delivered to ${result.delivered}/${result.members} members; spent a server token`
+    `posted sealed message for #${shortKey(keyHex)}, delivered to ${result.delivered}/${result.devices} devices of ${result.members} members; spent a server token`
   );
 }
 
@@ -478,8 +624,8 @@ async function init() {
   if (!state.box) {
     state.box = await newDeviceBox();
   }
-  if (!state.incognitoId) {
-    state.incognitoId = hex(randomBytes(32));
+  if (!state.deviceSeed) {
+    state.deviceSeed = hex(randomBytes(32));
   }
   save();
 

@@ -30,6 +30,11 @@ function publicJSON(parts) {
   return { n: bigIntToHex(parts.n), e: bigIntToHex(parts.e) };
 }
 
+// The verifying half of a key, as read from publicJSON.
+function publicParts(obj) {
+  return { n: hexToBigInt(obj.n), e: hexToBigInt(obj.e) };
+}
+
 function signBlinded(parts, blindedHex) {
   const blinded = hexToBigInt(blindedHex);
   if (blinded <= 0n || blinded >= parts.n) {
@@ -51,6 +56,7 @@ module.exports = {
   loadOrCreateRSA,
   rsaParts,
   publicJSON,
+  publicParts,
   signBlinded,
   verifyToken,
 };

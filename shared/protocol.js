@@ -1,7 +1,57 @@
 const nacl = require("tweetnacl");
-const { utf8, hex, fromHex } = require("./bytes");
+const { utf8, hex, fromHex, concat } = require("./bytes");
 
 const APP_ID = "foratalk";
+const MAX_NOTIFICATION_AGE = 60;
+
+// A notification is number `seq` of those sent to one device since the server began
+// counting at time `since`.
+function notificationPayload(appId, deviceId, since, seq, sentAt, message) {
+  return concat(utf8(`notification|${appId}|${deviceId}|${since}|${seq}|${sentAt}|`), message);
+}
+
+// The server signs each message for one device, numbered and timed, for the app to check.
+function signNotification(secretKey, appId, message, to, sentAt = Math.floor(Date.now() / 1000)) {
+  const { deviceId, since, seq } = to;
+  const payload = notificationPayload(appId, deviceId, since, seq, sentAt, message);
+  const signature = hex(nacl.sign.detached(payload, secretKey));
+  return { sent_at: sentAt, since, seq, signature };
+}
+
+// What the relay encrypts for the device:
+// sent_at (4 bytes) || since (4) || seq (4) || signature (64) || message.
+// The device ID is signed but left out: the device knows its own.
+function packNotification(signed, message) {
+  const numbers = signed ? [signed.sent_at, signed.since, signed.seq] : [];
+  if (numbers.length !== 3 || !numbers.every(Number.isInteger)) {
+    throw new Error("sent_at, since and seq required");
+  }
+  const signature = fromHex(signed.signature);
+  if (signature.length !== 64) throw new Error("signature must be 64 bytes");
+  const head = Buffer.alloc(12);
+  numbers.forEach((n, i) => head.writeUInt32BE(n, 4 * i));
+  return concat(head, signature, message);
+}
+
+// Accepts a message the server signed recently for one of these device IDs.
+function verifyNotification(publicKey, appId, packed, deviceIds) {
+  if (packed.length <= 76) throw new Error("notification too short");
+  const head = Buffer.from(packed);
+  const [sentAt, since, seq] = [0, 4, 8].map((at) => head.readUInt32BE(at));
+  const message = packed.slice(76);
+  const deviceId = deviceIds.find((id) =>
+    nacl.sign.detached.verify(
+      notificationPayload(appId, id, since, seq, sentAt, message),
+      packed.slice(12, 76),
+      publicKey
+    )
+  );
+  if (!deviceId) throw new Error("server signature invalid");
+  if (Math.abs(Math.floor(Date.now() / 1000) - sentAt) > MAX_NOTIFICATION_AGE) {
+    throw new Error("notification is stale");
+  }
+  return { message, deviceId, since, seq };
+}
 
 function destPayload(appId, deviceToken, expiresAt) {
   return utf8(`${appId}|${deviceToken}|${expiresAt}`);
@@ -13,6 +63,11 @@ function newTicket() {
 
 function authPayload(appId, expiresAt, ticket) {
   return utf8(`${appId}|${expiresAt}|${ticket}`);
+}
+
+// What a permit signs: the right of one app's server to notify one device.
+function permitPayload(appId, deviceToken) {
+  return utf8(`permit|${appId}|${deviceToken}`);
 }
 
 function signKeyPairFromJSON(obj) {
@@ -85,6 +140,10 @@ function verifyAuthorization(publicKey, auth) {
 
 module.exports = {
   APP_ID,
+  permitPayload,
+  signNotification,
+  packNotification,
+  verifyNotification,
   signKeyPairFromJSON,
   newSignKeyJSON,
   signDestination,

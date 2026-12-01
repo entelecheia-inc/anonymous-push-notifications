@@ -4,12 +4,14 @@ const { WebSocketServer } = require("ws");
 const { hex, fromHex, loadOrCreateJSON } = require("../shared/bytes");
 const {
   APP_ID,
+  permitPayload,
   newSignKeyJSON,
   signKeyPairFromJSON,
   signDestination,
   verifyDestination,
   verifyAuthorization,
 } = require("../shared/protocol");
+const { publicParts, publicJSON, verifyToken } = require("../shared/blind");
 const { createServer, json, error, readJSON } = require("../shared/http");
 
 const LISTEN = process.env.DPNS_LISTEN || "127.0.0.1:9000";
@@ -21,14 +23,14 @@ const DEST_TTL = 24 * 60 * 60;
 const signJSON = loadOrCreateJSON(path.join(ROOT, "data", "dpns-ed25519.json"), newSignKeyJSON);
 const keys = signKeyPairFromJSON(signJSON);
 
-const apps = new Map(); // app_id -> verify public key bytes
+const apps = new Map(); // app_id -> { verifyKey, permitKey }
 const sockets = new Map(); // device_token -> ws
 const usedTickets = new Set(); // server ticket + device_token
 
-function registerApp(appId, verifyKeyHex) {
-  const pk = fromHex(verifyKeyHex);
-  if (pk.length !== 32) throw new Error("verify key must be 32 bytes");
-  apps.set(appId, pk);
+function registerApp(appId, verifyKeyHex, permitKeyJSON) {
+  const verifyKey = fromHex(verifyKeyHex);
+  if (verifyKey.length !== 32) throw new Error("verify key must be 32 bytes");
+  apps.set(appId, { verifyKey, permitKey: publicParts(permitKeyJSON) });
 }
 
 const httpServer = createServer({
@@ -40,13 +42,22 @@ const httpServer = createServer({
   },
   "POST /v1/register-app": async (req, res) => {
     const body = await readJSON(req);
-    if (!body.app_id || !body.verify_key) {
-      error(res, 400, "app_id and verify_key required");
+    if (!body.app_id || !body.verify_key || !body.permit_key) {
+      error(res, 400, "app_id, verify_key and permit_key required");
       return;
     }
-    registerApp(body.app_id, body.verify_key);
+    registerApp(body.app_id, body.verify_key, body.permit_key);
     console.log(`dpns: registered app ${body.app_id}`);
     json(res, 200, { ok: true });
+  },
+  // Every device of an app is given the same permit key.
+  "GET /v1/permit-key"(req, res, url) {
+    const app = apps.get(url.searchParams.get("app_id"));
+    if (!app) {
+      error(res, 404, "unknown app");
+      return;
+    }
+    json(res, 200, publicJSON(app.permitKey));
   },
   "POST /v1/push": async (req, res) => {
     const body = await readJSON(req);
@@ -56,9 +67,19 @@ const httpServer = createServer({
       error(res, 400, `destination: ${err.message}`);
       return;
     }
-    const appPk = apps.get(body.destination.app_id);
-    if (!appPk) {
+    const app = apps.get(body.destination.app_id);
+    if (!app) {
       error(res, 400, "unknown app");
+      return;
+    }
+    // The server must have granted the right to notify this very device.
+    const permitted = permitPayload(body.destination.app_id, body.destination.device_token);
+    if (
+      typeof body.permit !== "string" ||
+      !/^[0-9a-f]{1,1024}$/.test(body.permit) ||
+      !verifyToken(app.permitKey, permitted, body.permit)
+    ) {
+      error(res, 403, "no permit for this device");
       return;
     }
     if (!body.authorization || body.authorization.app_id !== body.destination.app_id) {
@@ -66,7 +87,7 @@ const httpServer = createServer({
       return;
     }
     try {
-      verifyAuthorization(appPk, body.authorization);
+      verifyAuthorization(app.verifyKey, body.authorization);
     } catch (err) {
       error(res, 400, `authorization: ${err.message}`);
       return;
@@ -119,7 +140,7 @@ httpServer.on("upgrade", (req, socket, head) => {
     const prev = sockets.get(deviceToken);
     if (prev && prev !== ws) {
       try {
-        prev.close();
+        prev.close(4000, "device token taken by a newer connection");
       } catch {
         // ignore
       }

@@ -3,6 +3,7 @@ const { concat } = require("./bytes");
 
 const PAD_SIZE = 2048;
 const CHANNEL_PAD = 1024;
+const DEST_PAD = 1536;
 
 // RFC 8410 SPKI / PKCS8 prefixes for X25519.
 const SPKI_PREFIX = Buffer.from("302a300506032b656e032100", "hex");
@@ -76,8 +77,8 @@ function aesGcmDecrypt(key32, iv, encAndTag) {
 }
 
 // Wire: eph_pub (32) || iv (12) || ciphertext || tag (16)
-function sealFor(recipientPub, plaintext) {
-  const padded = pad(plaintext);
+function sealFor(recipientPub, plaintext, size = PAD_SIZE) {
+  const padded = pad(plaintext, size);
   const { publicKey: ephPub, privateKey: ephPriv } = crypto.generateKeyPairSync("x25519");
   const secret = crypto.diffieHellman({
     privateKey: ephPriv,
@@ -106,6 +107,16 @@ function channelId(key32) {
   return crypto.createHash("sha256").update(Buffer.from(key32)).digest("hex");
 }
 
+// An ID for use in one channel, as a hash of 32-byte parts:
+//   incognito ID = (user seed, channel key)
+//   device ID    = (device seed, device token, channel key)
+// Without the seed, an ID cannot be matched to a device token or to IDs in other channels.
+function scopedId(...parts) {
+  const hash = crypto.createHash("sha256");
+  for (const part of parts) hash.update(Buffer.from(part));
+  return hash.digest("hex");
+}
+
 function encryptChannel(key32, obj) {
   const { utf8, hex } = require("./bytes");
   const padded = pad(utf8(JSON.stringify(obj)), CHANNEL_PAD);
@@ -130,12 +141,14 @@ function decryptChannel(key32, hexBody) {
 module.exports = {
   PAD_SIZE,
   CHANNEL_PAD,
+  DEST_PAD,
   pad,
   unpad,
   generateX25519,
   sealFor,
   openBox,
   channelId,
+  scopedId,
   encryptChannel,
   decryptChannel,
 };
