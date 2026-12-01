@@ -16,6 +16,7 @@ const state = {
   log: [],
   connected: false,
   ws: null,
+  relays: [],
 };
 
 function load() {
@@ -78,6 +79,9 @@ function renderStatus() {
     <div><span class="dot ${state.connected ? "on" : ""}"></span>DPNS ${
       state.connected ? "connected" : "offline"
     }</div>
+    <div>Relays ${
+      state.config && state.config.relay_count != null ? state.config.relay_count : "—"
+    } live</div>
     <div>Relay ${state.relayId || "—"}</div>
     <div>${escapeHtml(state.realName || "not enrolled")}</div>
     <div>Server tokens ${state.tokens.length}</div>
@@ -253,12 +257,21 @@ async function ensureTokens() {
   log(`holding ${state.tokens.length} unlinkable server tokens`, "ok");
 }
 
+async function loadRelays() {
+  const live = await fetch(state.config.server + "/v1/config").then((r) => r.json());
+  Object.assign(state.config, live);
+  state.relays = live.relays || [];
+  renderStatus();
+  return state.relays;
+}
+
 async function pickRelay() {
-  const data = await api("/v1/relays");
-  if (!data.relays.length) throw new Error("no relays are up");
+  let list = state.relays;
+  if (!list.length) list = await loadRelays();
+  if (!list.length) throw new Error("no relays are up");
   const choice =
-    data.relays.find((r) => r.id === state.relayId) ||
-    data.relays[Math.floor(Math.random() * data.relays.length)];
+    list.find((r) => r.id === state.relayId) ||
+    list[Math.floor(Math.random() * list.length)];
   state.relayId = choice.id;
   save();
   return choice;
@@ -428,7 +441,11 @@ async function init() {
   try {
     const live = await fetch(state.config.server + "/v1/config").then((r) => r.json());
     Object.assign(state.config, live);
-    log("loaded ForaTalk config from server", "ok");
+    state.relays = live.relays || [];
+    log(
+      `loaded ForaTalk config: ${live.relay_count} live relay${live.relay_count === 1 ? "" : "s"}`,
+      "ok"
+    );
   } catch {
     log("using local config — backends must be on 127.0.0.1");
   }

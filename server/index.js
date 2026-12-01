@@ -15,7 +15,7 @@ const {
   signBlinded,
   verifyToken,
 } = require("../shared/blind");
-const { createServer, json, error, readJSON, postJSON, bearer } = require("../shared/http");
+const { createServer, json, error, readJSON, postJSON, getJSON, bearer } = require("../shared/http");
 const { loadUsers, saveUsers, publicIdentities, passwordHashOf } = require("../shared/users");
 
 const LISTEN = process.env.SERVER_LISTEN || "127.0.0.1:8080";
@@ -74,6 +74,36 @@ function requireUser(req, res) {
   return { username, user };
 }
 
+function probeRelay(url) {
+  return Promise.race([
+    getJSON(`${url}/health`)
+      .then((body) => !!(body && body.ok))
+      .catch(() => false),
+    new Promise((resolve) => setTimeout(() => resolve(false), 400)),
+  ]);
+}
+
+async function liveRelays() {
+  const entries = [...relays.entries()];
+  const up = await Promise.all(entries.map(([, url]) => probeRelay(url)));
+  return entries
+    .filter((_, i) => up[i])
+    .map(([id, url]) => ({ id, url }))
+    .sort((a, b) => Number(a.id) - Number(b.id));
+}
+
+async function publicConfig() {
+  const live = await liveRelays();
+  return {
+    app_id: APP_ID,
+    dpns_http: DPNS_URL,
+    dpns_ws: DPNS_WS,
+    server: `http://${host}:${port}`,
+    relay_count: live.length,
+    relays: live,
+  };
+}
+
 function consumeAuthToken(body) {
   if (!body.token || !body.signature) {
     const err = new Error("token and signature required");
@@ -126,13 +156,8 @@ const httpServer = createServer({
   "GET /health"(req, res) {
     json(res, 200, { ok: true, service: "foratalk-server" });
   },
-  "GET /v1/config"(req, res) {
-    json(res, 200, {
-      app_id: APP_ID,
-      dpns_http: DPNS_URL,
-      dpns_ws: DPNS_WS,
-      server: `http://${host}:${port}`,
-    });
+  "GET /v1/config": async (req, res) => {
+    json(res, 200, await publicConfig());
   },
   "GET /v1/push-key"(req, res) {
     json(res, 200, { verify_key: hex(keys.publicKey), app_id: APP_ID });
@@ -140,10 +165,9 @@ const httpServer = createServer({
   "GET /v1/blind-key"(req, res) {
     json(res, 200, publicJSON(rsa));
   },
-  "GET /v1/relays"(req, res) {
-    json(res, 200, {
-      relays: [...relays.entries()].map(([id, url]) => ({ id, url })),
-    });
+  "GET /v1/relays": async (req, res) => {
+    const live = await liveRelays();
+    json(res, 200, { relay_count: live.length, relays: live });
   },
   "POST /v1/relays": async (req, res) => {
     const body = await readJSON(req);

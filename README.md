@@ -47,13 +47,16 @@ sequenceDiagram
 
 ### 2. Device registers with DPNS and a relay
 
-The destination credential never goes to the ForaTalk server.
+On page load the ForaTalk server returns how many relays are live (and their URLs). The client picks one at random. The destination credential never goes to the ForaTalk server.
 
 ```mermaid
 sequenceDiagram
     participant Page as ForaTalk page
+    participant Server as ForaTalk server
     participant DPNS
     participant Relay as Relay N
+    Page->>Server: GET /v1/config
+    Server->>Page: relay_count + live relay URLs
     Page->>DPNS: WebSocket connect
     DPNS->>Page: Ed25519 destination credential<br/>(device token + expiry)
     Page->>Relay: Destination credential + X25519 public key
